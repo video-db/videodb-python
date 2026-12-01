@@ -1269,7 +1269,8 @@ class RTStream:
 
         A direct alert checks one event on the stream's frames every window. It needs no
         understanding and no index. Write the event prompt as a condition that is true or
-        false, for example "A person is visible in the doorway".
+        false, for example "A person is visible in the doorway". Deduplicate deliveries
+        on ``notification_id``.
 
         :param str event_id: ID of the event, from :meth:`Connection.create_event`
         :param str callback_url: HTTPS URL that receives the alert
