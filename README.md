@@ -50,7 +50,7 @@ VideoDB lets an AI agent watch, search and clip video.
 - **Claude Code**: `claude mcp add --transport http videodb https://mcp.videodb.io/mcp`
 - **Cursor or any MCP client**: Add the remote MCP server and log in once: `https://mcp.videodb.io/mcp`
 
-Free to start: $20 of credits, no credit card. [Steps for every client](https://docs.videodb.io/pages/mcp/connect).
+Free to start: $10 of credits, no credit card. [Steps for every client](https://docs.videodb.io/pages/mcp/connect).
 
 The Python SDK below is for writing code against VideoDB yourself.
 
@@ -109,7 +109,7 @@ pip install videodb
 
 ### Establishing a Connection
 
-Get your API key from [VideoDB Console](https://console.videodb.io). Free to start: $20 of credits, no credit card.
+Get your API key from [VideoDB Console](https://console.videodb.io). Free to start: $10 of credits, no credit card.
 
 ```python
 import videodb
