@@ -418,6 +418,16 @@ async def test_native_window_and_permission_contracts():
     c._send_command.return_value = {"status": "granted"}
     assert await c.get_permission_status("screen_capture") == "granted"
     assert await c.request_permission("accessibility") is True
+    # The recorder acknowledges every request, even a refusal.
+    for native, expected in (("denied", False), ("granted", True), ("notDetermined", False)):
+        c._send_command.side_effect = lambda name, params=None, native=native: (
+            {"requested": True} if name == "requestPermission" else {"status": native}
+        )
+        assert await c.request_permission("microphone") is expected
+        c._send_command.assert_awaited_with(
+            "getPermissionStatus", {"permission": "microphone"}
+        )
+    c._send_command.side_effect = None
     with pytest.raises(ValueError):
         await c.get_permission_status("invalid")
 
