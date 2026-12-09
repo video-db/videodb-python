@@ -631,12 +631,12 @@ class CaptureClient:
             "requestPermission", {"permission": binary_kind}
         )
 
-        # Binary returns {"requested": True} to confirm the request was initiated
-        # or may return {"status": "granted"} if already granted.
+        # The recorder replies {"requested": True} whether the user allowed or
+        # refused, so read the real outcome from its status check.
         if result.get("requested") is True:
-            return True
-
-        status = result.get("status", result.get("permission_status"))
+            status = await self.get_permission_status(kind)
+        else:
+            status = result.get("status", result.get("permission_status"))
         if status == "granted":
             return True
         elif status == "denied":
