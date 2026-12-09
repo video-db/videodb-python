@@ -576,6 +576,22 @@ alert_id = scene_index.create_alert(
 scene_index.disable_alert(alert_id)
 scene_index.enable_alert(alert_id)
 
+# Direct alert: watch the stream for one event, with no index.
+# Write the event prompt as a condition that is true or false.
+event_id = conn.create_event(
+    event_prompt="A person is visible in the doorway.", label="doorway_occupied"
+)
+alert_id = rtstream.create_alert(
+    event_id=event_id,
+    callback_url="https://example.com/callback",
+    segmentation={"type": "time", "window": "5s"},  # 2 to 60 seconds
+    threshold=50,          # score 0-100 at or above which it fires
+    cooldown_seconds=30,   # minimum gap between notifications
+)
+alert = rtstream.get_alert(alert_id)  # status, runtime_status and health
+rtstream.disable_alert(alert_id)
+rtstream.enable_alert(alert_id)
+
 # Generate stream with player metadata
 stream_url = rtstream.generate_stream(
     start=1711000000,
@@ -597,52 +613,38 @@ streams = coll.list_rtstreams()
 
 ### Capture Sessions (Desktop Recording)
 
-Record screen, microphone, and system audio from desktop applications using native capture binaries:
+Record screen, microphone and system audio with the native capture runtime.
+See [capture APIs, installation and recovery](https://github.com/video-db/videodb-python/blob/main/docs/capture.md).
 
 ```bash
-# Install capture dependencies
 pip install 'videodb[capture]'
 ```
 
 ```python
 from videodb.capture import CaptureClient
 
-# Backend: Create a capture session
-cap = coll.create_capture_session(
-    end_user_id="user_abc",
-    callback_url="https://example.com/webhook"
-)
+# Backend: create a session and issue a token for its owning user.
+cap = coll.create_capture_session(end_user_id="user_abc")
+token = conn.generate_client_token(expires_in=86400, user_id="user_abc")
 
-# Generate a client token for secure desktop auth
-token = conn.generate_client_token(expires_in=86400)
-
-# Desktop client: Start capture
-client = CaptureClient(session_token=token)
-
-# Request permissions
+# Desktop: run within an async function. Keep API keys on your backend.
+client = CaptureClient(client_token=token)
 await client.request_permission("microphone")
-await client.request_permission("screen")
-
-# Configure channels and start recording
-await client.start_capture_session(
-    session_id=cap.id,
-    channels=[
-        {"type": "mic", "name": "mic:default"},
-        {"type": "system_audio", "name": "system_audio:default"},
-        {"type": "display", "name": "display:1"},
-    ]
-)
-
-# Stop capture
-await client.stop_capture_session()
-
-# Get session details and export
-cap = coll.get_capture_session(cap.id)
-export_result = cap.export()
-
-# List all capture sessions
-sessions = coll.list_capture_sessions()
+await client.request_permission("screen_capture")
+channels = await client.list_channels()
+selected = [channel for channel in
+            (channels.displays.default, channels.mics.default) if channel]
+started = await client.start_session(cap.id, selected, resolution="720p")
+# Consume client.events() concurrently; recording-live announces live readiness.
+# Later, when the user stops:
+await client.stop_session()
+# Delivery may require a fresh token; configure a provider or relay explicitly.
+await client.wait_for_processing(session_id=cap.id)
+await client.shutdown()
 ```
+
+Authorized deferred recording, audio-only capture, window controls, notices,
+meeting events, and fresh-token recovery are documented in the [capture guide](https://github.com/video-db/videodb-python/blob/main/docs/capture.md).
 
 ### WebSocket Events
 
