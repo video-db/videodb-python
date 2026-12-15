@@ -187,6 +187,7 @@ class CaptureClient:
         *,
         get_recorder_token=None,
         max_token_refresh_attempts: int = 3,
+        client_name: Optional[str] = None,
     ):
         if (
             isinstance(max_token_refresh_attempts, bool)
@@ -195,6 +196,8 @@ class CaptureClient:
         ):
             raise ValueError("max_token_refresh_attempts must be a positive integer")
         self.client_token = client_token
+        # Host app name sent by recorder 0.3.7+ (e.g. "call-md"); None keeps the recorder default.
+        self.client_name = client_name
         self.base_url = base_url or os.environ.get("VIDEO_DB_API", VIDEO_DB_API)
         self._binary_path = get_capture_binary_path()
         self._proc = None
@@ -298,6 +301,8 @@ class CaptureClient:
             params = {"apiUrl": self.base_url}
             if self.client_token:
                 params["sessionToken"] = self.client_token
+            if self.client_name is not None:
+                params["clientName"] = self.client_name
             result = await self._write_command("init", params)
             self._capabilities = (result or {}).get("capabilities", {})
         except BaseException:
