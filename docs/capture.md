@@ -1,6 +1,6 @@
 # Capture
 
-Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.6. The Python capture
+Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.8. The Python capture
 extra installs it.
 
 ```bash

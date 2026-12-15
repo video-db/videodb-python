@@ -500,6 +500,8 @@ for line in sys.stdin:
     if name == 'init':
         if initialized:
             raise RuntimeError('duplicate init')
+        if command['params'].get('clientName') != 'call-md':
+            raise RuntimeError('clientName missing from init')
         initialized = True
         result = {'capabilities': {'instantStart': True}}
     elif not initialized:
@@ -517,7 +519,7 @@ for line in sys.stdin:
 
     async def scenario():
         with patch("videodb.capture.get_capture_binary_path", return_value=str(script)):
-            c = CaptureClient()
+            c = CaptureClient(client_name="call-md")
         results = await asyncio.gather(
             c.get_capabilities(), c.get_notices(), c.get_capabilities()
         )
