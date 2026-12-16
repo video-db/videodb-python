@@ -2,8 +2,11 @@
 
 Source: recorder `dev` commit `c60821ca1275e3611a75617c964b529a465d4d9f` (PR #95).
 These replace every earlier 0.3.9 candidate, including `4f3f178` and `bc14be7`.
-The release is prepared locally; binary publication by Lalit must precede SDK
-push or publication. Updating these pins does not publish any artifacts.
+The final archives and checksum files are published at
+`https://artifacts.videodb.io/capture/v0.3.9/`. All four public archive downloads
+were verified against the hashes below. SDK branches remain local; no npm/PyPI
+publication or merge was performed. Python wheels still require a separate build
+and publication from these final artifacts.
 
 | Archive | SHA256 |
 | --- | --- |
