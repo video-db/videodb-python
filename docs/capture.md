@@ -84,7 +84,7 @@ default microphone/system audio. Empty selections are invalid. Resolution is
 
 ## Partial recordings
 
-Recorder 0.3.9 preserves full audio through stop when a video format change affects decoding. Such recordings have `partial: true` and `partialReason: "video_format_changed"`, with video held at the last good picture; this no longer means the recording failed. `video_dropout` is a new partial reason for video ending early. Preserve unknown reason strings. Partial media is distinct from delivery failure; wait for `processing-complete` to confirm ingestion.
+Recorder 0.3.9 preserves full audio through stop when a video format change affects decoding. Such recordings have `partial: true` and `partialReason: "video_format_changed"`, with video held at the last good picture; this no longer means the recording failed. `video_dropout` and `writer_failed` are additional partial reasons in the final build. Preserve unknown reason strings. Partial media is distinct from delivery failure; wait for `processing-complete` to confirm ingestion. Legacy audio-only failures use the existing `recording-relay-failed` and `processing-failed` events with `RECONCILIATION_REQUIRED` or `DELIVERY_INTERRUPTED`.
 
 ## Events and delivery
 
@@ -127,7 +127,7 @@ Both commands take no parameters and are read-only. They can run before `init`:
 the SDK starts the process if needed without sending `init`. The binary always
 returns a successful snapshot, including when no recording or detector exists;
 ordinary process/transport errors can still propagate. Requires a binary with the
-final T78 commands; the final 0.3.9 hash update is pending.
+final T78 commands; see the [final 0.3.9 artifact pins](capture-binary-0.3.9.md).
 
 `getAudioActivity` returns `{recording, mic, systemAudio}`. Each recorded track has
 `quietSignalSeconds`, `quietSoundSeconds`, and `paused`. Active durations are
