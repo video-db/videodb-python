@@ -30,6 +30,8 @@ arguments. Python timeouts are **seconds**; Node `timeoutMs` is milliseconds.
 | `wait_for_processing(recording_id=... / session_id=...)` | `waitForProcessing({...})` | Exactly one target; caches early completion, rejects final failure/exit/timeout |
 | `shutdown(wait_for_processing=False)` | `shutdown({waitForProcessing:false})` | Explicitly suspend pending delivery for recovery |
 | `pause_tracks([...])`, `resume_tracks([...])` | `pauseTracks([...])`, `resumeTracks([...])` | Legacy track names or selected channel IDs (0.3.6+) |
+| `get_audio_activity()` | `getAudioActivity()` | Read-only audio activity; works before init |
+| `get_mic_holders()` | `getMicHolders()` | Read-only holder snapshot; first call opts in to collection |
 | `get_notices()` | `getNotices()` | Active notices; also consume `recording-notice` events |
 | `get_windows()` | `getWindows()` | Native capabilities; Linux portal support must be read from the result |
 | `switch_window(...)`, `set_window_enabled(...)` | `switchWindow(...)`, `setWindowEnabled(...)` | Window selection and privacy controls |
@@ -113,3 +115,36 @@ tokens and resume delivery when a provider is configured. For manual recovery,
 create a client without a provider, list authorized jobs, issue fresh tokens via
 your backend, relay each selected job, and await processing completion. Keep the
 same API environment and owning user. Do not blindly relay failed/incomplete jobs.
+
+## Read-only activity queries (T78)
+
+```python
+activity = await client.get_audio_activity()
+holders = await client.get_mic_holders()
+```
+
+Both commands take no parameters and are read-only. They can run before `init`:
+the SDK starts the process if needed without sending `init`. The binary always
+returns a successful snapshot, including when no recording or detector exists;
+ordinary process/transport errors can still propagate. Requires a binary with the
+final T78 commands; the final 0.3.9 hash update is pending.
+
+`getAudioActivity` returns `{recording, mic, systemAudio}`. Each recorded track has
+`quietSignalSeconds`, `quietSoundSeconds`, and `paused`. Active durations are
+numbers; paused tracks have both durations `null` and `paused: true`. An
+unrecorded track is `null`; when not recording, both tracks are `null` and
+`recording` is false.
+
+`getMicHolders` returns `{observedAt, available, mic: {apps}, camera: {inUse, apps},
+limits}`. `observedAt` is an ISO timestamp or `null`, and `camera.inUse` is a
+boolean or `null`. Before init or without a detector, `available` is false,
+`observedAt` and `camera.inUse` are null, and app arrays are empty.
+
+The binary does no extra holder collection until `getMicHolders` is first called
+in that process. That call opts in and returns `available: false` with
+`limits: ["warming_up"]`; a subsequent detector poll fills the snapshot (about
+2 seconds, up to 30 seconds during macOS backoff). The SDK does not poll or wait
+for availability. `limits` is a string array: known values are `warming_up`,
+`mic_unavailable`, `camera_unavailable`, `camera_device_wide`, and
+`slow_observation`. Unknown values pass through unchanged. Python preserves
+native response keys and returns dictionaries (`null` becomes `None`).

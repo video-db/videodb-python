@@ -202,6 +202,7 @@ class CaptureClient:
         self._binary_path = get_capture_binary_path()
         self._proc = None
         self._initialization = None
+        self._native_initialized = False
         self._readers = []
         self._futures = {}
         self._spawned = False
@@ -269,34 +270,40 @@ class CaptureClient:
             raise ValueError("timeout must be positive and finite (seconds)")
         return value
 
-    async def _ensure_process(self):
+    async def _ensure_process(self, initialize=True):
         if self._suspending:
             raise RuntimeError("CaptureClient is suspending")
-        if self._initialization is None:
-            if self.initialized:
-                return
-            self._initialization = asyncio.create_task(self._initialize())
-        task = self._initialization
-        try:
-            await asyncio.shield(task)
-        finally:
-            if task.done() and self._initialization is task:
-                self._initialization = None
+        while True:
+            if self._initialization is None:
+                if self.initialized and (not initialize or self._native_initialized):
+                    return
+                self._initialization = asyncio.create_task(self._initialize(initialize))
+            task = self._initialization
+            try:
+                await asyncio.shield(task)
+            finally:
+                if task.done() and self._initialization is task:
+                    self._initialization = None
 
-    async def _initialize(self):
-        self._capabilities = {}
-        proc = await asyncio.create_subprocess_exec(
-            self._binary_path,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._proc = proc
-        self._spawned = True
-        self._readers = [
-            asyncio.create_task(self._read_stdout_loop(proc)),
-            asyncio.create_task(self._read_stderr_loop(proc)),
-        ]
+    async def _initialize(self, initialize=True):
+        if not self.initialized:
+            self._capabilities = {}
+            self._native_initialized = False
+            proc = await asyncio.create_subprocess_exec(
+                self._binary_path,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._proc = proc
+            self._spawned = True
+            self._readers = [
+                asyncio.create_task(self._read_stdout_loop(proc)),
+                asyncio.create_task(self._read_stderr_loop(proc)),
+            ]
+        proc = self._proc
+        if not initialize or self._native_initialized:
+            return
         try:
             params = {"apiUrl": self.base_url}
             if self.client_token:
@@ -305,6 +312,7 @@ class CaptureClient:
                 params["clientName"] = self.client_name
             result = await self._write_command("init", params)
             self._capabilities = (result or {}).get("capabilities", {})
+            self._native_initialized = True
         except BaseException:
             if proc.returncode is None:
                 try:
@@ -537,6 +545,16 @@ class CaptureClient:
                 self._token_requests.pop(rid, None)
             if self._token_tasks.get(rid) is asyncio.current_task():
                 self._token_tasks.pop(rid, None)
+
+    async def get_audio_activity(self) -> Dict[str, Any]:
+        """Read native audio activity without sending init or starting capture."""
+        await self._ensure_process(initialize=False)
+        return await self._write_command("getAudioActivity")
+
+    async def get_mic_holders(self) -> Dict[str, Any]:
+        """Read holders; the first call opts in to native collection and warms up."""
+        await self._ensure_process(initialize=False)
+        return await self._write_command("getMicHolders")
 
     async def get_capabilities(self):
         await self._ensure_process()

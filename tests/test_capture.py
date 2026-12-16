@@ -504,6 +504,10 @@ for line in sys.stdin:
             raise RuntimeError('clientName missing from init')
         initialized = True
         result = {'capabilities': {'instantStart': True}}
+    elif name in ('getAudioActivity', 'getMicHolders'):
+        result = {'initialized': initialized}
+    elif name == 'shutdown':
+        result = {}
     elif not initialized:
         raise RuntimeError('command before init')
     elif name == 'getNotices':
@@ -520,6 +524,9 @@ for line in sys.stdin:
     async def scenario():
         with patch("videodb.capture.get_capture_binary_path", return_value=str(script)):
             c = CaptureClient(client_name="call-md")
+        assert await asyncio.gather(c.get_audio_activity(), c.get_mic_holders()) == [
+            {"initialized": False}, {"initialized": False}
+        ]
         results = await asyncio.gather(
             c.get_capabilities(), c.get_notices(), c.get_capabilities()
         )
@@ -531,6 +538,11 @@ for line in sys.stdin:
         await c.shutdown()
         assert not c.initialized
         assert not c._futures
+        assert all(task.done() for task in c._readers)
+        # A query-only process shuts down without ever sending init.
+        assert await c.get_audio_activity() == {"initialized": False}
+        await c.shutdown()
+        assert not c.initialized
         assert all(task.done() for task in c._readers)
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
@@ -594,3 +606,22 @@ async def test_invalid_managed_channels_and_owner_never_reach_binary():
             channels=[AudioChannel("mic:default", "Mic")],
         )
     c._send_command.assert_not_called()
+
+
+@run
+async def test_activity_queries_preserve_all_native_shapes_without_init():
+    from pathlib import Path
+
+    fixtures = json.loads((Path(__file__).parent / "activity-fixtures.json").read_text())
+    for command, method in [
+        ("getAudioActivity", "get_audio_activity"),
+        ("getMicHolders", "get_mic_holders"),
+    ]:
+        for reply in fixtures[command]:
+            c = client()
+            c._write_command.return_value = reply
+            assert await getattr(c, method)() is reply
+            c._ensure_process.assert_awaited_once_with(initialize=False)
+            c._write_command.assert_awaited_once_with(command)
+            c._send_command.assert_not_awaited()
+            assert not c.is_capturing
