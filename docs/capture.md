@@ -1,6 +1,6 @@
 # Capture
 
-Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.8. The Python capture
+Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.9. The Python capture
 extra installs it.
 
 ```bash
@@ -79,6 +79,10 @@ Run examples inside an async function. `live=False` belongs only on authorized
 only is supported; otherwise select at most one display/window and optional
 default microphone/system audio. Empty selections are invalid. Resolution is
 `720p` or `1080p`; native errors retain `CaptureCommandError.code`.
+
+## Partial recordings
+
+Recorder 0.3.9 preserves full audio through stop when a video format change affects decoding. Such recordings have `partial: true` and `partialReason: "video_format_changed"`, with video held at the last good picture; this no longer means the recording failed. `video_dropout` is a new partial reason for video ending early. Preserve unknown reason strings. Partial media is distinct from delivery failure; wait for `processing-complete` to confirm ingestion.
 
 ## Events and delivery
 
