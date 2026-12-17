@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Union
 from enum import Enum
 
 from videodb._constants import ApiPath
-from videodb._upload import upload_bytes
+from videodb._upload import upload_bytes, upload_content
 from videodb._utils._video import build_iframe_embed_code
 from videodb.exceptions import InvalidRequestError
 
@@ -1405,10 +1405,9 @@ class Timeline:
 
         if payload_size > MAX_PAYLOAD_SIZE:
             # Upload timeline data as a file to avoid HTTP content length limits
-            timeline_url = self._upload_timeline_data(json_str)
             stream_data = self.connection.post(
                 path=ApiPath.editor,
-                data={"timeline_url": timeline_url},
+                data=self._upload_timeline_data(json_str),
             )
         else:
             stream_data = self.connection.post(
@@ -1427,16 +1426,19 @@ class Timeline:
         for lut in luts:
             lut.upload(self.connection)
 
-    def _upload_timeline_data(self, json_str: str) -> str:
-        """Upload timeline JSON data as a file and return the URL.
+    def _upload_timeline_data(self, json_str: str) -> dict:
+        """Upload timeline JSON data as a file and return the request body that refers to it.
+
+        ``{"timeline_upload_id": ...}`` when the server gave an upload ID (S3), else
+        ``{"timeline_url": ...}`` for a server that only hands out a form-POST URL.
 
         :param str json_str: The JSON string of timeline data to upload
-        :return: The URL of the uploaded file
-        :rtype: str
+        :return: Request body for the editor API
+        :rtype: dict
         :raises InvalidRequestError: If upload fails
         """
         try:
-            return upload_bytes(
+            ref = upload_content(
                 _connection=self.connection,
                 content=json_str,
                 name="timeline_data.json",
@@ -1448,6 +1450,9 @@ class Timeline:
                 f"Failed to upload timeline data: {str(e)}",
                 getattr(e, "response", None),
             ) from None
+        if "upload_id" in ref:
+            return {"timeline_upload_id": ref["upload_id"]}
+        return {"timeline_url": ref["url"]}
 
     def download_stream(self, stream_url: str) -> dict:
         """Download a stream from the timeline.
