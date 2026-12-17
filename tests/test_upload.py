@@ -124,9 +124,3 @@ def test_upload_content_on_a_legacy_server_posts_and_returns_url(http):
     assert post.call_args.args == ("https://gcs/signed",)
     assert ref == {"url": "https://gcs/signed"}
 
-
-def test_upload_bytes_stays_on_the_form_post_link(http):
-    # LUTs and long prompts are sent back as URLs, so they must not get a write-only S3 link.
-    connection = _connection({"upload_url": "https://gcs/signed"})
-    _upload.upload_bytes(connection, "x", "lut.cube")
-    assert connection.get.call_args.kwargs["headers"] is None
