@@ -68,6 +68,31 @@ def upload_bytes(
     return instructions.get("upload_url")
 
 
+def upload_content(
+    _connection,
+    content: Union[str, bytes],
+    name: str,
+    content_type: str = "application/octet-stream",
+    collection_id: Optional[str] = None,
+) -> dict:
+    """Upload in-memory content as the server instructs and return how to refer to it.
+
+    Advertises the methods this SDK can follow. Returns ``{"upload_id": ...}`` when the server
+    gave one (its signed URL only writes, so it is never sent back), else ``{"url": ...}`` with
+    the form-POST URL of a server that only knows that form.
+    """
+    collection_id = collection_id or _connection.collection_id
+    instructions = _upload_instructions(_connection, name, collection_id, methods=UPLOAD_METHODS)
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    try:
+        _send(instructions, name, content, content_type)
+    except requests.exceptions.RequestException as e:
+        raise VideodbError("Error while uploading content", cause=e)
+    upload_id = instructions.get("upload_id")
+    return {"upload_id": upload_id} if upload_id else {"url": instructions.get("upload_url")}
+
+
 def upload(
     _connection,
     source: Optional[str] = None,

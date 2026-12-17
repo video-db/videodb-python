@@ -101,3 +101,32 @@ def test_upload_bytes_keeps_legacy_contract(http):
     assert _upload.upload_bytes(connection, "{}", "timeline_data.json", "application/json") == "https://gcs/signed"
     assert connection.get.call_args.kwargs["headers"] is None
     assert post.call_args.kwargs["files"]["file"] == ("timeline_data.json", "{}", "application/json")
+
+
+def test_upload_content_follows_put_and_returns_upload_id(http):
+    put, post = http
+    connection = _connection({
+        "upload_url": "https://s3/signed", "method": "PUT", "headers": {}, "upload_id": "local-1",
+    })
+    ref = _upload.upload_content(connection, '{"tracks": []}', "timeline_data.json", "application/json")
+    assert connection.get.call_args.kwargs["headers"] == {"X-Upload-Methods": "PUT, POST"}
+    post.assert_not_called()
+    assert put.call_args.args == ("https://s3/signed",)
+    assert put.call_args.kwargs["data"] == b'{"tracks": []}'
+    assert ref == {"upload_id": "local-1"}
+
+
+def test_upload_content_on_a_legacy_server_posts_and_returns_url(http):
+    put, post = http
+    connection = _connection({"upload_url": "https://gcs/signed"})
+    ref = _upload.upload_content(connection, "{}", "timeline_data.json", "application/json")
+    put.assert_not_called()
+    assert post.call_args.args == ("https://gcs/signed",)
+    assert ref == {"url": "https://gcs/signed"}
+
+
+def test_upload_bytes_stays_on_the_form_post_link(http):
+    # LUTs and long prompts are sent back as URLs, so they must not get a write-only S3 link.
+    connection = _connection({"upload_url": "https://gcs/signed"})
+    _upload.upload_bytes(connection, "x", "lut.cube")
+    assert connection.get.call_args.kwargs["headers"] is None
