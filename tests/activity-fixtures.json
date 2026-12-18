@@ -1,0 +1,79 @@
+{
+  "getAudioActivity": [
+    {
+      "recording": false,
+      "mic": null,
+      "systemAudio": null
+    },
+    {
+      "recording": true,
+      "mic": {
+        "quietSignalSeconds": 12,
+        "quietSoundSeconds": 40,
+        "paused": false
+      },
+      "systemAudio": {
+        "quietSignalSeconds": 0,
+        "quietSoundSeconds": 3,
+        "paused": false
+      }
+    },
+    {
+      "recording": true,
+      "mic": {
+        "quietSignalSeconds": null,
+        "quietSoundSeconds": null,
+        "paused": true
+      },
+      "systemAudio": null
+    }
+  ],
+  "getMicHolders": [
+    {
+      "observedAt": null,
+      "available": false,
+      "mic": {
+        "apps": []
+      },
+      "camera": {
+        "inUse": null,
+        "apps": []
+      },
+      "limits": []
+    },
+    {
+      "observedAt": null,
+      "available": false,
+      "mic": {
+        "apps": []
+      },
+      "camera": {
+        "inUse": null,
+        "apps": []
+      },
+      "limits": [
+        "warming_up"
+      ]
+    },
+    {
+      "observedAt": "2026-12-16T05:30:00.123Z",
+      "available": true,
+      "mic": {
+        "apps": [
+          "us.zoom.xos"
+        ]
+      },
+      "camera": {
+        "inUse": true,
+        "apps": []
+      },
+      "limits": [
+        "camera_device_wide",
+        "mic_unavailable",
+        "camera_unavailable",
+        "slow_observation",
+        "future_limit"
+      ]
+    }
+  ]
+}
