@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Union
 from enum import Enum
 
 from videodb._constants import ApiPath
-from videodb._upload import upload_bytes
+from videodb._upload import upload_content
 from videodb._utils._video import build_iframe_embed_code
 from videodb.exceptions import InvalidRequestError
 
@@ -437,6 +437,8 @@ class Lut:
             raise ValueError("intensity must be between 0 and 1")
         self.src = src
         self.intensity = intensity
+        # Set when a local file was uploaded by upload ID; the server turns it into a read link.
+        self.upload_id = None
 
     def is_local(self) -> bool:
         """Whether ``src`` is a local file path rather than a URL.
@@ -447,16 +449,20 @@ class Lut:
         return not self.src.startswith(("http://", "https://"))
 
     def upload(self, connection) -> str:
-        """Upload a local ``.cube`` file and point ``src`` at the uploaded URL.
+        """Upload a local ``.cube`` file as the server instructs.
 
-        Called by :meth:`Timeline.generate_stream`; a ``src`` that is already a URL
-        is left unchanged.
+        Called by :meth:`Timeline.generate_stream`; a ``src`` that is already a URL,
+        or a file already uploaded, is left unchanged. When the server gives an
+        upload ID it is kept in ``upload_id``; otherwise ``src`` becomes the
+        uploaded URL.
 
         :param connection: API connection instance used for the upload
-        :return: The URL now held in ``src``
+        :return: The upload ID, or the URL now held in ``src``
         :rtype: str
         :raises InvalidRequestError: If the file cannot be read or the upload fails
         """
+        if self.upload_id:
+            return self.upload_id
         if not self.is_local():
             return self.src
         try:
@@ -465,7 +471,7 @@ class Lut:
         except OSError as e:
             raise InvalidRequestError(f"Failed to read LUT file: {e}") from None
         try:
-            self.src = upload_bytes(
+            ref = upload_content(
                 _connection=connection,
                 content=content,
                 name=os.path.basename(self.src),
@@ -475,6 +481,10 @@ class Lut:
             raise InvalidRequestError(
                 f"Failed to upload LUT: {str(e)}", getattr(e, "response", None)
             ) from None
+        if "upload_id" in ref:
+            self.upload_id = ref["upload_id"]
+            return self.upload_id
+        self.src = ref["url"]
         return self.src
 
     def to_json(self) -> dict:
@@ -483,6 +493,8 @@ class Lut:
         :return: Dictionary containing LUT properties
         :rtype: dict
         """
+        if self.upload_id:
+            return {"upload_id": self.upload_id, "intensity": self.intensity}
         return {"src": self.src, "intensity": self.intensity}
 
 
@@ -1405,10 +1417,9 @@ class Timeline:
 
         if payload_size > MAX_PAYLOAD_SIZE:
             # Upload timeline data as a file to avoid HTTP content length limits
-            timeline_url = self._upload_timeline_data(json_str)
             stream_data = self.connection.post(
                 path=ApiPath.editor,
-                data={"timeline_url": timeline_url},
+                data=self._upload_timeline_data(json_str),
             )
         else:
             stream_data = self.connection.post(
@@ -1427,16 +1438,19 @@ class Timeline:
         for lut in luts:
             lut.upload(self.connection)
 
-    def _upload_timeline_data(self, json_str: str) -> str:
-        """Upload timeline JSON data as a file and return the URL.
+    def _upload_timeline_data(self, json_str: str) -> dict:
+        """Upload timeline JSON data as a file and return the request body that refers to it.
+
+        ``{"timeline_upload_id": ...}`` when the server gave an upload ID (S3), else
+        ``{"timeline_url": ...}`` for a server that only hands out a form-POST URL.
 
         :param str json_str: The JSON string of timeline data to upload
-        :return: The URL of the uploaded file
-        :rtype: str
+        :return: Request body for the editor API
+        :rtype: dict
         :raises InvalidRequestError: If upload fails
         """
         try:
-            return upload_bytes(
+            ref = upload_content(
                 _connection=self.connection,
                 content=json_str,
                 name="timeline_data.json",
@@ -1448,6 +1462,9 @@ class Timeline:
                 f"Failed to upload timeline data: {str(e)}",
                 getattr(e, "response", None),
             ) from None
+        if "upload_id" in ref:
+            return {"timeline_upload_id": ref["upload_id"]}
+        return {"timeline_url": ref["url"]}
 
     def download_stream(self, stream_url: str) -> dict:
         """Download a stream from the timeline.

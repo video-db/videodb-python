@@ -5,7 +5,7 @@ import uuid
 from typing import Optional, Union, List, Dict, Any, Literal, Tuple
 from videodb._upload import (
     upload,
-    upload_bytes,
+    upload_content,
 )
 from videodb._constants import (
     ApiPath,
@@ -630,22 +630,18 @@ class Collection:
 
         payload_size = len(json.dumps(payload).encode("utf-8"))
         if payload_size > MaxSupported.generate_text_payload_size:
-            payload = {
-                "prompt_url": upload_bytes(
-                    _connection=self._connection,
-                    content=prompt,
-                    name=f"generate_text_prompt_{uuid.uuid4().hex}.txt",
-                    content_type="text/plain; charset=utf-8",
-                    collection_id=self.id,
-                ),
-                "model_name": model_name,
-                "response_type": response_type,
-                "callback_url": callback_url,
-                "sandbox_id": sandbox_id,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "model_config": model_config,
-            }
+            ref = upload_content(
+                _connection=self._connection,
+                content=prompt,
+                name=f"generate_text_prompt_{uuid.uuid4().hex}.txt",
+                content_type="text/plain; charset=utf-8",
+                collection_id=self.id,
+            )
+            payload.pop("prompt")
+            if "upload_id" in ref:
+                payload["prompt_upload_id"] = ref["upload_id"]
+            else:
+                payload["prompt_url"] = ref["url"]
 
         return self._connection.post(
             path=f"{ApiPath.collection}/{self.id}/{ApiPath.generate}/{ApiPath.text}",
