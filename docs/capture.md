@@ -83,6 +83,13 @@ only is supported; otherwise select at most one display/window and optional
 default microphone/system audio. Empty selections are invalid. Resolution is
 `720p` or `1080p`; native errors retain `CaptureCommandError.code`.
 
+A stop sent while the start is pending is honoured: the start raises
+`CAPTURE_INTERRUPTED`, and the stop's timeout counts from when the start settles.
+If nothing was recorded, `stop_recording()` returns `{"status": "cancelled"}`
+instead of `{"status": "ready", "recordingId": ...}` and nothing is delivered.
+Check `status` before reading `recordingId`; a cancelled result carries
+`recordingId`/`sessionId` only when the recorder supplied them.
+
 ## Partial recordings
 
 Recorder 0.3.9 preserves full audio through stop when a video format change affects decoding. Such recordings have `partial: true` and `partialReason: "video_format_changed"`, with video held at the last good picture; this no longer means the recording failed. `video_dropout` and `writer_failed` are additional partial reasons in the final build. Preserve unknown reason strings. Partial media is distinct from delivery failure; wait for `processing-complete` to confirm ingestion. Legacy audio-only failures use the existing `recording-relay-failed` and `processing-failed` events with `RECONCILIATION_REQUIRED` or `DELIVERY_INTERRUPTED`.
@@ -107,9 +114,11 @@ Supply an async `get_recorder_token` callback to automate refresh. It receives
 native identity fields and `forceRefresh: True`; managed jobs include owner and
 collection, session jobs include session ID. Return a fresh token or `None` for
 an unrelated job. Use either automatic refresh or manual event handling, not both.
-The default refresh limit is three; managed attempts reset only on measured
-sending/server progress, not relay acceptance. Reusing a token is rejected and
-provider exceptions are sanitized. The callback should bound its own HTTP calls.
+The default refresh limit is three; attempts reset on measured sending/server
+progress (managed jobs) or a listing, not on relay acceptance. After
+`recording-token-error` the recorder stops asking; `list_recordings()` or
+`list_local_recordings()` makes it ask again, and the SDK answers with a fresh
+token. Reusing a token is rejected and provider exceptions are sanitized. The callback should bound its own HTTP calls.
 
 `list_recordings(owner)` adopts only matching-owner jobs. Listing may request
 tokens and resume delivery when a provider is configured. For manual recovery,

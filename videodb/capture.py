@@ -227,9 +227,11 @@ class CaptureClient:
         self._token_provider = get_recorder_token
         self._max_refresh = max_token_refresh_attempts
         self._token_hashes = {}
+        # Automatic refreshes since the last listing or measured progress.
         self._refresh_attempts = {}
         self._token_tasks = {}
-        self._token_refresh_stopped = set()
+        # Bumped on each recorder token error; requests made before it are dropped.
+        self._token_errors = {}
         self._token_requests = {}
         self._generation = 0
         self._shutting_down = False
@@ -329,11 +331,14 @@ class CaptureClient:
             await proc.wait()
             raise
 
-    async def _send_command(self, command, params=None, timeout=30):
+    async def _send_command(self, command, params=None, timeout=30, **options):
         await self._ensure_process()
-        return await self._write_command(command, params, timeout)
+        return await self._write_command(command, params, timeout, **options)
 
-    async def _write_command(self, command, params=None, timeout=30):
+    async def _write_command(
+        self, command, params=None, timeout=30, *, start_settled=None
+    ):
+        """With ``start_settled``, write at once but start the timeout when that event is set."""
         self._timeout(timeout)
         command_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
@@ -353,7 +358,18 @@ class CaptureClient:
                 await self._proc.stdin.drain()
                 return await future
 
-            return await asyncio.wait_for(receive(), timeout)
+            if start_settled is None:
+                return await asyncio.wait_for(receive(), timeout)
+            # The recorder runs this command once the pending start finishes.
+            await self._proc.stdin.drain()
+            settled = asyncio.ensure_future(start_settled.wait())
+            try:
+                await asyncio.wait(
+                    {future, settled}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                settled.cancel()
+            return await asyncio.wait_for(future, timeout)
         finally:
             self._futures.pop(command_id, None)
             if not future.done():
@@ -414,6 +430,7 @@ class CaptureClient:
             self._pending_sessions.discard(sid)
             self._retrying.discard(rid)
             self._token_hashes.pop(rid, None)
+            self._refresh_attempts.pop(rid, None)
         self._changed.set()
 
     def _handle_event(self, event, replay=False):
@@ -469,13 +486,13 @@ class CaptureClient:
                 return
             self._recording_sessions[rid] = sid
         if name == "recording-token-error":
-            self._token_refresh_stopped.add(rid)
+            self._token_errors[rid] = self._token_errors.get(rid, 0) + 1
             self._set_outcome(
                 payload,
                 CaptureCommandError(
                     {
                         "code": "TOKEN_REFRESH_FAILED",
-                        "message": "Recorder rejected authorization; relay explicitly with a fresh token",
+                        "message": "Recorder rejected authorization; list recordings or relay with a fresh token",
                     }
                 ),
             )
@@ -511,30 +528,36 @@ class CaptureClient:
                 self._token_requests[rid] = request
                 previous = self._token_tasks.get(rid)
                 task = asyncio.create_task(
-                    self._supply_token(payload, self._generation, request, previous)
+                    self._supply_token(
+                        payload,
+                        self._generation,
+                        self._token_errors.get(rid, 0),
+                        request,
+                        previous,
+                    )
                 )
                 self._token_tasks[rid] = task
 
-    async def _supply_token(self, event, generation, request, previous):
+    def _token_request_stale(self, rid, generation, epoch):
+        """A restart or a later recorder token error supersedes this request."""
+        return generation != self._generation or self._token_errors.get(rid, 0) != epoch
+
+    async def _supply_token(self, event, generation, epoch, request, previous):
         rid = event["recordingId"]
         try:
             if previous:
                 await previous
-            if generation != self._generation or rid in self._token_refresh_stopped:
+            if self._token_request_stale(rid, generation, epoch):
                 return
             outcome = self._outcomes.get("recording:" + rid)
             if outcome is not None and not isinstance(outcome, Exception):
                 return
             hashes = self._token_hashes.setdefault(rid, set())
-            attempts = (
-                self._refresh_attempts.get(rid, 0)
-                if event.get("owner")
-                else len(hashes)
-            )
+            attempts = self._refresh_attempts.get(rid, 0)
             if attempts >= self._max_refresh:
                 raise ValueError("Refresh limit")
             token = await self._token_provider(dict(event, forceRefresh=True))
-            if generation != self._generation or rid in self._token_refresh_stopped:
+            if self._token_request_stale(rid, generation, epoch):
                 return
             if token is None:
                 self._pending_recordings.discard(rid)
@@ -554,10 +577,7 @@ class CaptureClient:
                 failure.retryable is True or failure.code == "RECORDING_BUSY"
             ):
                 return
-            if (
-                generation == self._generation
-                and rid not in self._token_refresh_stopped
-            ):
+            if not self._token_request_stale(rid, generation, epoch):
                 error = "Could not obtain or submit a fresh recorder token"
                 self._set_outcome(
                     event,
@@ -780,9 +800,10 @@ class CaptureClient:
             await pending["sent"].wait()
             if pending["submitted"]:
                 # Keep the start's capture lock until this overlapping stop settles.
+                # The stop receives the start's settlement; its timeout counts from there.
                 finished = pending.setdefault("stop_finished", asyncio.Event())
                 try:
-                    yield True
+                    yield pending["done"]
                     await pending["done"].wait()
                     if stop == "managed":
                         self._managed_id = None
@@ -793,7 +814,7 @@ class CaptureClient:
                 return
         async with self._capture_lock:
             if not start:
-                yield False
+                yield None
                 return
             pending = {
                 "mode": start,
@@ -803,7 +824,7 @@ class CaptureClient:
             }
             self._start_pending = pending
             try:
-                yield False
+                yield None
             finally:
                 pending["sent"].set()
                 pending["done"].set()
@@ -886,17 +907,23 @@ class CaptureClient:
                 self._pending_sessions.discard(capture_session_id)
                 raise
 
+    async def _send_stop(self, params, timeout, start_settled):
+        """A stop queued behind a pending start is timed from when that start settles."""
+        if start_settled is None:
+            return await self._send_command("stopRecording", params, timeout=timeout)
+        return await self._send_command(
+            "stopRecording", params, timeout=timeout, start_settled=start_settled
+        )
+
     async def stop_session(self):
         """Stop capture; use wait_for_processing for delivery completion."""
-        async with self._capture_operation(stop="session"):
+        async with self._capture_operation(stop="session") as start_settled:
             if self._managed_id:
                 raise RuntimeError("Use stop_recording for managed capture")
             if not self.initialized:
                 return
-            await self._send_command(
-                "stopRecording",
-                {"sessionId": self._session_id or "current"},
-                timeout=155,
+            await self._send_stop(
+                {"sessionId": self._session_id or "current"}, 155, start_settled
             )
             self._session_id = None
 
@@ -967,16 +994,23 @@ class CaptureClient:
                 self._starting_events.pop(owner, None)
 
     async def stop_recording(self, *, upload_token=None, timeout=None):
-        """Wait for finalization readiness, not ingestion. Timeout is in seconds."""
-        async with self._capture_operation(stop="managed") as starting:
-            if not self._managed_id and not starting:
+        """Wait for finalization readiness, not ingestion. Timeout is in seconds.
+
+        Returns ``{"status": "ready", "recordingId", "durationSeconds"}``, or
+        ``{"status": "cancelled"}`` when the stop ended capture before any media was
+        recorded; nothing is then delivered, and ``recordingId``/``sessionId`` are present
+        only when the recorder supplied them. During a pending start the timeout counts
+        from when the start settles.
+        """
+        async with self._capture_operation(stop="managed") as start_settled:
+            if not self._managed_id and start_settled is None:
                 raise RuntimeError("No managed recording is active")
             timeout = self._timeout(
                 timeout
                 if timeout is not None
                 else (
                     155
-                    if starting
+                    if start_settled is not None
                     else max(
                         155, (time.monotonic() - self._managed_started_at) / 4 + 30
                     )
@@ -984,11 +1018,23 @@ class CaptureClient:
             )
             params = {} if upload_token is None else {"uploadToken": upload_token}
             try:
-                result = await self._send_command(
-                    "stopRecording", params, timeout=timeout
-                )
+                result = await self._send_stop(params, timeout, start_settled)
+                if result.get("status") != "stopped":
+                    self._managed_id = None
+                    return result
+                # Nothing was recorded. A start that already replied supplied the real ID.
+                if start_settled is not None:
+                    await start_settled.wait()
+                rid = result.get("recordingId") or self._managed_id
                 self._managed_id = None
-                return result
+                cancelled = {"status": "cancelled"}
+                if rid:
+                    cancelled["recordingId"] = rid
+                    self._pending_recordings.discard(rid)
+                if result.get("sessionId"):
+                    cancelled["sessionId"] = result["sessionId"]
+                self._changed.set()
+                return cancelled
             except CaptureCommandError as error:
                 if error.code == "FINALIZE_FAILED":
                     self._managed_id = None
@@ -1021,7 +1067,11 @@ class CaptureClient:
             await self._send_command(command, {"tracks": tracks})
 
     async def list_recordings(self, owner):
-        """Adopt owner-scoped retained jobs; a configured provider may resume delivery."""
+        """Adopt owner-scoped retained jobs; a configured provider may resume delivery.
+
+        The recorder then asks again for tokens it needs, including after
+        ``recording-token-error``. Each listing starts a fresh automatic refresh budget.
+        """
         async with self._listing_lock:
             self._check_open()
             if not isinstance(owner, str) or not owner.strip():
@@ -1040,6 +1090,7 @@ class CaptureClient:
                     rid = job["recordingId"]
                     adopted.add(rid)
                     self._owners[rid] = owner
+                    self._refresh_attempts.pop(rid, None)
                     if job["stage"] == "complete" and job.get("result"):
                         self._set_outcome(
                             job,
@@ -1068,10 +1119,15 @@ class CaptureClient:
                 self._listing_events.pop(owner, None)
 
     async def list_local_recordings(self):
-        """List session jobs for this API environment; does not itself relay them."""
+        """List session jobs for this API environment; does not itself relay them.
+
+        The recorder then asks for tokens it needs; each listing starts a fresh
+        automatic refresh budget.
+        """
         response = await self._send_command("listLocalRecordings")
         for job in response["recordings"]:
             self._recording_sessions[job["recordingId"]] = job["sessionId"]
+            self._refresh_attempts.pop(job["recordingId"], None)
         return response["recordings"]
 
     async def relay_recording(self, recording_id, upload_token, *, owner=None):
@@ -1088,7 +1144,6 @@ class CaptureClient:
             raise ValueError("Matching owner is required for managed relay")
         if owner:
             self._owners[recording_id] = owner
-        self._token_refresh_stopped.discard(recording_id)
         self._pending_recordings.add(recording_id)
         self._retrying.discard(recording_id)
         self._outcomes.pop("recording:" + recording_id, None)
