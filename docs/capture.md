@@ -1,6 +1,6 @@
 # Capture
 
-This branch prepares Python SDK 0.5.5 for capture binary 0.3.10 (unpublished),
+This branch prepares Python SDK 0.5.5 for the published capture binary 0.3.10 archives,
 matching the Node SDK 0.4.3 pin branch. The Python capture extra requires the
 separate 0.3.10 binary wheels to be published first.
 
@@ -128,7 +128,7 @@ Both commands take no parameters and are read-only. They can run before `init`:
 the SDK starts the process if needed without sending `init`. The binary always
 returns a successful snapshot, including when no recording or detector exists;
 ordinary process/transport errors can still propagate. Requires a binary with the
-final T78 commands; see the [0.3.10 preparation and compatibility](capture-binary-0.3.10.md).
+final T78 commands; see the [0.3.10 published pins and compatibility](capture-binary-0.3.10.md).
 
 `getAudioActivity` returns `{recording, mic, systemAudio}`. Each recorded track has
 `quietSignalSeconds`, `quietSoundSeconds`, and `paused`. Active durations are

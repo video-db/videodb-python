@@ -1,10 +1,12 @@
-# Capture 0.3.10 SDK preparation (unpublished)
+# Capture 0.3.10 published binary pins
 
 Recorder source: `dev` `b856e1237825d1d0701cbbe863039ef2717f54ce`.
-The four local archives were verified against the producer SHA-256s. This is a
-local pin branch, not a published SDK release. Lalit publishes recorder 0.3.10;
-do not push this branch or publish npm/PyPI packages before the public downloads
-match these hashes. SDK package versions remain Node 0.4.3 and Python 0.5.5.
+The original producer archives and checksum files are published at
+`https://artifacts.videodb.io/capture/v0.3.10/`. All four public downloads match
+the hashes below, and all public checksum files match the producer files.
+Verification time: `2026-12-21T05:55:09.160367+00:00`.
+Both SDK pin branches are pushed; SDK package versions remain Node 0.4.3 and
+Python 0.5.5. No SDK package release or new PR was performed.
 
 | Archive | SHA-256 |
 | --- | --- |
@@ -17,7 +19,8 @@ Node pins these archive hashes in both package configuration and the runtime
 installer. Python pins `videodb-capture-bin==0.3.10`; that separate wheel package
 must be built and published from these artifacts before installing the capture
 extra. Archive hashes are provenance, not wheel hashes or pip integrity checks.
-No artifact upload, package publication, push, or new PR is part of this update.
+Only the S3 archives and checksum files have been published. Python binary wheels
+and npm/PyPI SDK packages have not been published by this update.
 
 ## Host compatibility
 
@@ -67,4 +70,5 @@ The commands and JSON envelopes have not changed.
 - Python: 36 tests pass on Python 3.9 and 3.12; Ruff passes. SDK sdist and wheel
   build and pass `twine check`; wheel metadata pins capture-bin 0.3.10.
 - All four producer archives match the supplied hashes and Node installer pins.
-  No public download verification or native hardware capture was performed.
+  Public downloads and checksum files were verified after publication. Native
+  hardware capture was not repeated by the SDK/distribution task.
