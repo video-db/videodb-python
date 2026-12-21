@@ -1,7 +1,8 @@
 # Capture
 
-Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.9. The Python capture
-extra installs it.
+Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.10. The Python capture
+extra installs it. Capture binary 0.3.10 allows several recorder processes under one
+OS account, so pass a stable `client_name`: recovery finds recordings by it.
 
 ```bash
 pip install 'videodb[capture]'
@@ -127,7 +128,7 @@ Both commands take no parameters and are read-only. They can run before `init`:
 the SDK starts the process if needed without sending `init`. The binary always
 returns a successful snapshot, including when no recording or detector exists;
 ordinary process/transport errors can still propagate. Requires a binary with the
-final T78 commands; see the [final 0.3.9 artifact pins](capture-binary-0.3.9.md).
+the audio activity and mic holder commands, which capture binary 0.3.9 and later provide.
 
 `getAudioActivity` returns `{recording, mic, systemAudio}`. Each recorded track has
 `quietSignalSeconds`, `quietSoundSeconds`, and `paused`. Active durations are

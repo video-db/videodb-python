@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 import asyncio
 import json
@@ -168,6 +169,10 @@ class CaptureCommandError(RuntimeError):
     def __init__(self, result):
         detail = result if isinstance(result, dict) else {}
         self.code = detail.get("code", "UNKNOWN_ERROR")
+        self.details = (
+            dict(detail["details"]) if isinstance(detail.get("details"), dict) else {}
+        )
+        self.retryable = self.details.get("retryable", detail.get("retryable"))
         super().__init__(detail.get("message", "Recorder command failed"))
 
 
@@ -209,6 +214,7 @@ class CaptureClient:
         self._session_id = None
         self._managed_id = None
         self._managed_started_at = 0
+        self._start_pending = None
         self._capabilities = {}
         self._pending_sessions = set()
         self._pending_recordings = set()
@@ -223,6 +229,7 @@ class CaptureClient:
         self._token_hashes = {}
         self._refresh_attempts = {}
         self._token_tasks = {}
+        self._token_refresh_stopped = set()
         self._token_requests = {}
         self._generation = 0
         self._shutting_down = False
@@ -419,6 +426,7 @@ class CaptureClient:
         if name == "error" and payload.get("code") in {
             "INSTANCE_ALREADY_RUNNING",
             "INSTANCE_LOCK_UNAVAILABLE",
+            "RECORDING_STATE_ERROR",
         }:
             for future in list(self._futures.values()):
                 if not future.done():
@@ -436,7 +444,13 @@ class CaptureClient:
                     if owner in buffer:
                         buffer[owner].append(event)
                 return
-            if name == "recording-ready" and self._managed_id == rid:
+            if (
+                name == "recording-ready"
+                or (
+                    name == "recording-failed"
+                    and payload.get("errorCode") == "CAPTURE_INTERRUPTED"
+                )
+            ) and self._managed_id == rid:
                 self._managed_id = None
             if (
                 name == "processing-progress"
@@ -454,7 +468,18 @@ class CaptureClient:
             ):
                 return
             self._recording_sessions[rid] = sid
-        if name == "processing-complete":
+        if name == "recording-token-error":
+            self._token_refresh_stopped.add(rid)
+            self._set_outcome(
+                payload,
+                CaptureCommandError(
+                    {
+                        "code": "TOKEN_REFRESH_FAILED",
+                        "message": "Recorder rejected authorization; relay explicitly with a fresh token",
+                    }
+                ),
+            )
+        elif name == "processing-complete":
             self._set_outcome(payload, payload)
         elif name in {
             "recording-failed",
@@ -495,7 +520,7 @@ class CaptureClient:
         try:
             if previous:
                 await previous
-            if generation != self._generation:
+            if generation != self._generation or rid in self._token_refresh_stopped:
                 return
             outcome = self._outcomes.get("recording:" + rid)
             if outcome is not None and not isinstance(outcome, Exception):
@@ -509,7 +534,7 @@ class CaptureClient:
             if attempts >= self._max_refresh:
                 raise ValueError("Refresh limit")
             token = await self._token_provider(dict(event, forceRefresh=True))
-            if generation != self._generation:
+            if generation != self._generation or rid in self._token_refresh_stopped:
                 return
             if token is None:
                 self._pending_recordings.discard(rid)
@@ -524,8 +549,15 @@ class CaptureClient:
             self._refresh_attempts[rid] = attempts + 1
             request["submitted"] = True
             await self.relay_recording(rid, token, owner=event.get("owner"))
-        except Exception:
-            if generation == self._generation:
+        except Exception as failure:
+            if isinstance(failure, CaptureCommandError) and (
+                failure.retryable is True or failure.code == "RECORDING_BUSY"
+            ):
+                return
+            if (
+                generation == self._generation
+                and rid not in self._token_refresh_stopped
+            ):
                 error = "Could not obtain or submit a fresh recorder token"
                 self._set_outcome(
                     event,
@@ -741,6 +773,60 @@ class CaptureClient:
             raise ValueError("Select a display/window, default audio sources, or both")
         return result
 
+    @asynccontextmanager
+    async def _capture_operation(self, *, start=None, stop=None):
+        pending = self._start_pending
+        if stop and pending and pending["mode"] == stop:
+            await pending["sent"].wait()
+            if pending["submitted"]:
+                # Keep the start's capture lock until this overlapping stop settles.
+                finished = pending.setdefault("stop_finished", asyncio.Event())
+                try:
+                    yield True
+                    await pending["done"].wait()
+                    if stop == "managed":
+                        self._managed_id = None
+                    else:
+                        self._session_id = None
+                finally:
+                    finished.set()
+                return
+        async with self._capture_lock:
+            if not start:
+                yield False
+                return
+            pending = {
+                "mode": start,
+                "sent": asyncio.Event(),
+                "done": asyncio.Event(),
+                "submitted": False,
+            }
+            self._start_pending = pending
+            try:
+                yield False
+            finally:
+                pending["sent"].set()
+                pending["done"].set()
+                if "stop_finished" in pending:
+                    await pending["stop_finished"].wait()
+                if self._start_pending is pending:
+                    self._start_pending = None
+
+    async def _send_start_command(self, params):
+        # Initialization has completed; schedule start before waking a pending stop.
+        response = asyncio.create_task(
+            self._send_command("startRecording", params, timeout=310)
+        )
+        try:
+            await asyncio.sleep(0)
+            self._start_pending["submitted"] = True
+            self._start_pending["sent"].set()
+            return await response
+        finally:
+            if not response.done():
+                response.cancel()
+                await asyncio.gather(response, return_exceptions=True)
+
     async def start_session(
         self,
         capture_session_id: str,
@@ -753,7 +839,7 @@ class CaptureClient:
 
         Live streams become available on recording-live, not on this response.
         """
-        async with self._capture_lock:
+        async with self._capture_operation(start="session"):
             self._check_open()
             if self.is_capturing:
                 raise RuntimeError("A recording is already active")
@@ -794,7 +880,7 @@ class CaptureClient:
                 self._pending_sessions.add(capture_session_id)
                 self._outcomes.pop("session:" + capture_session_id, None)
             try:
-                return await self._send_command("startRecording", params, timeout=310)
+                return await self._send_start_command(params)
             except BaseException:
                 self._session_id = None
                 self._pending_sessions.discard(capture_session_id)
@@ -802,7 +888,7 @@ class CaptureClient:
 
     async def stop_session(self):
         """Stop capture; use wait_for_processing for delivery completion."""
-        async with self._capture_lock:
+        async with self._capture_operation(stop="session"):
             if self._managed_id:
                 raise RuntimeError("Use stop_recording for managed capture")
             if not self.initialized:
@@ -827,7 +913,7 @@ class CaptureClient:
         live=None,
     ):
         """Authorized deferred capture without live streams; stop queues delivery."""
-        async with self._capture_lock:
+        async with self._capture_operation(start="managed"):
             self._check_open()
             if self.is_capturing:
                 raise RuntimeError("A recording is already active")
@@ -866,9 +952,7 @@ class CaptureClient:
             buffered = []
             self._starting_events[owner] = buffered
             try:
-                started = await self._send_command(
-                    "startRecording", params, timeout=310
-                )
+                started = await self._send_start_command(params)
                 rid = started["recordingId"]
                 self._managed_id = rid
                 self._managed_started_at = time.monotonic()
@@ -884,13 +968,19 @@ class CaptureClient:
 
     async def stop_recording(self, *, upload_token=None, timeout=None):
         """Wait for finalization readiness, not ingestion. Timeout is in seconds."""
-        async with self._capture_lock:
-            if not self._managed_id:
+        async with self._capture_operation(stop="managed") as starting:
+            if not self._managed_id and not starting:
                 raise RuntimeError("No managed recording is active")
             timeout = self._timeout(
                 timeout
                 if timeout is not None
-                else max(155, (time.monotonic() - self._managed_started_at) / 4 + 30)
+                else (
+                    155
+                    if starting
+                    else max(
+                        155, (time.monotonic() - self._managed_started_at) / 4 + 30
+                    )
+                )
             )
             params = {} if upload_token is None else {"uploadToken": upload_token}
             try:
@@ -957,12 +1047,17 @@ class CaptureClient:
                                 "recordingId": rid,
                                 "owner": owner,
                                 "result": job["result"],
+                                **(
+                                    {"fileRetained": job["fileRetained"]}
+                                    if "fileRetained" in job
+                                    else {}
+                                ),
                             },
                         )
                     elif (
                         job["stage"] in {"ready", "uploaded", "processing"}
-                        and "recording:" + rid not in self._outcomes
-                    ):
+                        or job.get("busy") is True
+                    ) and "recording:" + rid not in self._outcomes:
                         self._pending_recordings.add(rid)
                 for event in buffered:
                     if event["payload"].get("recordingId") in adopted:
@@ -993,6 +1088,7 @@ class CaptureClient:
             raise ValueError("Matching owner is required for managed relay")
         if owner:
             self._owners[recording_id] = owner
+        self._token_refresh_stopped.discard(recording_id)
         self._pending_recordings.add(recording_id)
         self._retrying.discard(recording_id)
         self._outcomes.pop("recording:" + recording_id, None)
@@ -1003,13 +1099,35 @@ class CaptureClient:
         if owner:
             params["owner"] = owner
         try:
-            result = await self._send_command("relayRecording", params)
-            return result
-        except Exception:
-            error = RuntimeError(
-                "Relay request rejected; recording retained for recovery"
+            for attempt in range(3):
+                try:
+                    result = await self._send_command("relayRecording", params)
+                    if result.get("status") == "complete" and result.get("result"):
+                        self._set_outcome(
+                            {"recordingId": recording_id, "sessionId": sid}, result
+                        )
+                    return result
+                except CaptureCommandError as error:
+                    if error.code != "RECORDING_BUSY" or attempt == 2:
+                        raise
+                    await asyncio.sleep(0.25 * (attempt + 1))
+        except Exception as failure:
+            error = (
+                failure
+                if isinstance(failure, CaptureCommandError)
+                else RuntimeError(
+                    "Relay request rejected; recording retained for recovery"
+                )
             )
-            self._set_outcome({"recordingId": recording_id, "sessionId": sid}, error)
+            if isinstance(error, CaptureCommandError) and (
+                error.retryable is True or error.code == "RECORDING_BUSY"
+            ):
+                self._retrying.add(recording_id)
+                self._changed.set()
+            else:
+                self._set_outcome(
+                    {"recordingId": recording_id, "sessionId": sid}, error
+                )
             raise error from None
 
     async def wait_for_processing(
@@ -1122,5 +1240,9 @@ class CaptureClient:
             try:
                 yield await asyncio.wait_for(self._event_queue.get(), timeout=1)
             except asyncio.TimeoutError:
-                if self._spawned and not self.initialized and self._initialization is None:
+                if (
+                    self._spawned
+                    and not self.initialized
+                    and self._initialization is None
+                ):
                     break
