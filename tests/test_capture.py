@@ -642,7 +642,7 @@ async def test_stop_during_start_both_modes():
         c = client(client_token="live")
         pending = asyncio.get_running_loop().create_future()
 
-        async def command(name, params=None, timeout=30):
+        async def command(name, params=None, timeout=30, **options):
             if name == "startRecording":
                 return await pending
             if name == "stopRecording":
@@ -747,7 +747,7 @@ async def test_busy_relay_reuses_token_and_completed_retention():
 
 
 @run
-async def test_native_token_error_stops_inflight_refresh_until_explicit_relay():
+async def test_native_token_error_drops_inflight_refresh_then_answers_next_request():
     pending = asyncio.get_running_loop().create_future()
 
     async def provide(request):
@@ -763,19 +763,214 @@ async def test_native_token_error_stops_inflight_refresh_until_explicit_relay():
         "collectionId": "coll",
         "sessionId": "s",
     }
+
+    def relays():
+        return [
+            call.args[1]["uploadToken"]
+            for call in c._send_command.call_args_list
+            if call.args[0] == "relayRecording"
+        ]
+
     event(c, "recording-token-needed", **needed)
     await asyncio.sleep(0)
     event(c, "recording-token-error", **needed, error="rejected", fileRetained=True)
-    pending.set_result("fresh")
+    pending.set_result("stale")
     await asyncio.sleep(0)
+    assert relays() == []
+    # The recorder asks again (after a listing); that request is answered.
+    provider.side_effect = None
+    provider.return_value = "fresh"
     event(c, "recording-token-needed", **needed)
-    await asyncio.sleep(0)
-    assert provider.call_count == 1
-    assert not any(
-        call.args[0] == "relayRecording" for call in c._send_command.call_args_list
+    await asyncio.gather(*list(c._token_tasks.values()))
+    assert provider.call_count == 2
+    assert relays() == ["fresh"]
+
+
+@run
+async def test_listing_after_token_error_restarts_budget_and_rejects_used_tokens():
+    for mode in ("managed", "session"):
+        c = client(
+            get_recorder_token=AsyncMock(
+                side_effect=["fresh-1", "fresh-2", "fresh-3", "fresh-1"]
+            ),
+            max_token_refresh_attempts=1,
+        )
+        request = (
+            {"recordingId": "r", "owner": "alice", "collectionId": "coll"}
+            if mode == "managed"
+            else {"recordingId": "r", "sessionId": "s"}
+        )
+
+        async def command(name, params=None, timeout=30):
+            if name == "startRecording":
+                return {"recordingId": "r", "mode": "deferred"}
+            if name == "stopRecording":
+                return {"recordingId": "r", "status": "ready"}
+            if name == "listRecordings":
+                return {
+                    "recordings": [{"recordingId": "r", "owner": "alice", "stage": "ready"}]
+                }
+            if name == "listLocalRecordings":
+                return {"recordings": [{"recordingId": "r", "sessionId": "s"}]}
+            return {"recordingId": "r", "status": "accepted"}
+
+        c._send_command.side_effect = command
+
+        async def listing():
+            if mode == "managed":
+                await c.list_recordings("alice")
+            else:
+                await c.list_local_recordings()
+
+        async def ask():
+            event(c, "recording-token-needed", **request)
+            await asyncio.gather(*list(c._token_tasks.values()))
+
+        def relays():
+            return [
+                call.args[1]["uploadToken"]
+                for call in c._send_command.call_args_list
+                if call.args[0] == "relayRecording"
+            ]
+
+        if mode == "managed":
+            await start(c)
+            await c.stop_recording()
+        await ask()
+        # The recorder's own retry is over budget; it then reports the rejection.
+        await ask()
+        assert relays() == ["fresh-1"]
+        event(c, "recording-token-error", **request, error="rejected")
+        await listing()
+        await ask()
+        assert relays() == ["fresh-1", "fresh-2"]
+        await listing()
+        await ask()
+        assert relays() == ["fresh-1", "fresh-2", "fresh-3"]
+        # A token already used is never sent again, even with a fresh budget.
+        await listing()
+        await ask()
+        assert relays() == ["fresh-1", "fresh-2", "fresh-3"]
+        assert c._token_provider.await_count == 4
+
+
+@run
+async def test_stop_during_start_is_timed_from_start_settlement():
+    for mode in ("managed", "session"):
+        c = client(client_token="live")
+        pending = asyncio.get_running_loop().create_future()
+        stops = []
+
+        async def command(name, params=None, timeout=30, **options):
+            if name == "startRecording":
+                return await pending
+            stops.append((timeout, options.get("start_settled")))
+            return {"status": "stopped"}
+
+        c._send_command.side_effect = command
+        starting = asyncio.create_task(
+            start(c)
+            if mode == "managed"
+            else c.start_session("s", [AudioChannel("mic:default", "Mic")])
+        )
+        await asyncio.sleep(0)
+        stopping = asyncio.create_task(
+            c.stop_recording() if mode == "managed" else c.stop_session()
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+        [(timeout, settled)] = stops
+        assert timeout == 155
+        assert isinstance(settled, asyncio.Event) and not settled.is_set()
+        pending.set_exception(CaptureCommandError({"code": "CAPTURE_INTERRUPTED"}))
+        with pytest.raises(CaptureCommandError):
+            await starting
+        assert settled.is_set()
+        await asyncio.wait_for(stopping, 1)
+
+
+@run
+async def test_ipc_stop_timeout_starts_when_start_settles():
+    c = client()
+    c._write_command = CaptureClient._write_command.__get__(c)
+    c._proc.stdin = SimpleNamespace(write=Mock(), drain=AsyncMock())
+    settled = asyncio.Event()
+    stop = asyncio.create_task(
+        c._write_command("stopRecording", timeout=0.05, start_settled=settled)
     )
-    await c.relay_recording("r", "manual", owner="alice")
-    assert c._send_command.call_args.args[1]["uploadToken"] == "manual"
+    await asyncio.sleep(0.15)
+    assert not stop.done()
+    settled.set()
+    await asyncio.sleep(0.02)
+    assert not stop.done()
+    with pytest.raises(asyncio.TimeoutError):
+        await stop
+    assert not c._futures
+
+
+@run
+async def test_stop_cancelling_start_returns_typed_cancelled_result():
+    c = client()
+    pending = asyncio.get_running_loop().create_future()
+
+    async def command(name, params=None, timeout=30, **options):
+        if name == "startRecording":
+            return await pending
+        pending.set_exception(CaptureCommandError({"code": "CAPTURE_INTERRUPTED"}))
+        return {"status": "stopped"}
+
+    c._send_command.side_effect = command
+    starting = asyncio.create_task(start(c))
+    await asyncio.sleep(0)
+    result = await asyncio.wait_for(c.stop_recording(), 1)
+    with pytest.raises(CaptureCommandError) as error:
+        await starting
+    assert error.value.code == "CAPTURE_INTERRUPTED"
+    assert result == {"status": "cancelled"}
+    assert "recordingId" not in result
+    assert not c.is_capturing
+    await asyncio.wait_for(c.shutdown(), 1)
+
+
+@run
+async def test_stop_before_first_picture_carries_started_id_without_pending_delivery():
+    c = client()
+    await start(c)
+    c._send_command.side_effect = None
+    c._send_command.return_value = {"status": "stopped"}
+    assert await c.stop_recording() == {"status": "cancelled", "recordingId": "r"}
+    assert not c.is_capturing
+    assert "r" not in c._pending_recordings
+    event(
+        c,
+        "recording-failed",
+        recordingId="r",
+        owner="alice",
+        errorCode="CAPTURE_INTERRUPTED",
+        retryable=False,
+        fileRetained=False,
+    )
+    with pytest.raises(CaptureCommandError) as error:
+        await c.wait_for_processing(recording_id="r", timeout=1)
+    assert error.value.code == "CAPTURE_INTERRUPTED"
+    await asyncio.wait_for(c.shutdown(), 1)
+
+
+@run
+async def test_cancelled_stop_passes_through_ids_from_newer_recorder():
+    c = client()
+    await start(c)
+    c._send_command.side_effect = None
+    c._send_command.return_value = {
+        "status": "stopped",
+        "recordingId": "r2",
+        "sessionId": "s",
+    }
+    assert await c.stop_recording() == {
+        "status": "cancelled",
+        "recordingId": "r2",
+        "sessionId": "s",
+    }
 
 
 @run
