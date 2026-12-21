@@ -222,7 +222,9 @@ async def test_shutdown_kills_a_recorder_that_never_acknowledges():
 
 
 def test_client_built_outside_the_loop_and_events_wait_for_start():
-    c = client()  # no running loop here, as in `client = CaptureClient(); asyncio.run(main())`
+    c = (
+        client()
+    )  # no running loop here, as in `client = CaptureClient(); asyncio.run(main())`
     c._proc = None
 
     async def main():
@@ -419,7 +421,11 @@ async def test_native_window_and_permission_contracts():
     assert await c.get_permission_status("screen_capture") == "granted"
     assert await c.request_permission("accessibility") is True
     # The recorder acknowledges every request, even a refusal.
-    for native, expected in (("denied", False), ("granted", True), ("notDetermined", False)):
+    for native, expected in (
+        ("denied", False),
+        ("granted", True),
+        ("notDetermined", False),
+    ):
         c._send_command.side_effect = lambda name, params=None, native=native: (
             {"requested": True} if name == "requestPermission" else {"status": native}
         )
@@ -525,7 +531,8 @@ for line in sys.stdin:
         with patch("videodb.capture.get_capture_binary_path", return_value=str(script)):
             c = CaptureClient(client_name="call-md")
         assert await asyncio.gather(c.get_audio_activity(), c.get_mic_holders()) == [
-            {"initialized": False}, {"initialized": False}
+            {"initialized": False},
+            {"initialized": False},
         ]
         results = await asyncio.gather(
             c.get_capabilities(), c.get_notices(), c.get_capabilities()
@@ -612,7 +619,9 @@ async def test_invalid_managed_channels_and_owner_never_reach_binary():
 async def test_activity_queries_preserve_all_native_shapes_without_init():
     from pathlib import Path
 
-    fixtures = json.loads((Path(__file__).parent / "activity-fixtures.json").read_text())
+    fixtures = json.loads(
+        (Path(__file__).parent / "activity-fixtures.json").read_text()
+    )
     for command, method in [
         ("getAudioActivity", "get_audio_activity"),
         ("getMicHolders", "get_mic_holders"),
@@ -625,3 +634,232 @@ async def test_activity_queries_preserve_all_native_shapes_without_init():
             c._write_command.assert_awaited_once_with(command)
             c._send_command.assert_not_awaited()
             assert not c.is_capturing
+
+
+@run
+async def test_stop_during_start_both_modes():
+    for mode in ("managed", "session"):
+        c = client(client_token="live")
+        pending = asyncio.get_running_loop().create_future()
+
+        async def command(name, params=None, timeout=30):
+            if name == "startRecording":
+                return await pending
+            if name == "stopRecording":
+                pending.set_exception(
+                    CaptureCommandError({"code": "CAPTURE_INTERRUPTED"})
+                )
+                return {"recordingId": "r", "status": "ready"}
+
+        c._send_command.side_effect = command
+        starting = asyncio.create_task(
+            start(c)
+            if mode == "managed"
+            else c.start_session("s", [AudioChannel("mic:default", "Mic")])
+        )
+        await asyncio.sleep(0)
+        stopping = c.stop_recording() if mode == "managed" else c.stop_session()
+        await asyncio.wait_for(stopping, 1)
+        with pytest.raises(CaptureCommandError) as error:
+            await starting
+        assert error.value.code == "CAPTURE_INTERRUPTED"
+        assert not c.is_capturing
+        assert [call.args[0] for call in c._send_command.call_args_list] == [
+            "startRecording",
+            "stopRecording",
+        ]
+
+
+@run
+async def test_0310_notices_start_errors_and_retention():
+    c = client()
+    for code in [
+        "SYSTEM_OVERLOADED",
+        "LOW_BATTERY",
+        "BATTERY_STOPPED",
+        "LIVE_UNAVAILABLE",
+    ]:
+        for active in [True, False]:
+            event(c, "recording-notice", code=code, active=active, batteryPercent=5)
+            assert c._event_queue.get_nowait()["payload"] == {
+                "code": code,
+                "active": active,
+                "batteryPercent": 5,
+            }
+    for code in ["INSUFFICIENT_BATTERY", "NETWORK_ERROR", "NATIVE_START_FAILED"]:
+        c._send_command.side_effect = CaptureCommandError(
+            {"code": code, "details": {"retryable": True, "batteryPercent": 5}}
+        )
+        with pytest.raises(CaptureCommandError) as error:
+            await start(c)
+        assert error.value.code == code
+        assert error.value.retryable is True
+        assert error.value.details["batteryPercent"] == 5
+        assert not c.is_capturing
+    jobs = [
+        {
+            "recordingId": "busy",
+            "owner": "alice",
+            "stage": "finalizing",
+            "busy": True,
+            "retryable": True,
+        },
+        {
+            "recordingId": "done",
+            "owner": "alice",
+            "stage": "complete",
+            "result": {"videoId": "v"},
+            "fileRetained": False,
+        },
+    ]
+    c._send_command.side_effect = None
+    c._send_command.return_value = {"recordings": jobs}
+    assert await c.list_recordings("alice") == jobs
+    assert (await c.wait_for_processing(recording_id="done"))["fileRetained"] is False
+    c._send_command.side_effect = CaptureCommandError(
+        {"code": "RECORDINGS_UNAVAILABLE", "details": {"retryable": True}}
+    )
+    with pytest.raises(CaptureCommandError) as error:
+        await c.list_recordings("alice")
+    assert error.value.details["retryable"] is True
+
+
+@run
+async def test_busy_relay_reuses_token_and_completed_retention():
+    c = client()
+    c._send_command.side_effect = [
+        CaptureCommandError({"code": "RECORDING_BUSY", "details": {"retryable": True}}),
+        {
+            "recordingId": "r",
+            "status": "complete",
+            "result": {"videoId": "v"},
+            "fileRetained": False,
+        },
+    ]
+    assert (await c.relay_recording("r", "fresh", owner="alice"))[
+        "fileRetained"
+    ] is False
+    assert [call.args[1]["uploadToken"] for call in c._send_command.call_args_list] == [
+        "fresh",
+        "fresh",
+    ]
+    assert (await c.wait_for_processing(recording_id="r"))["fileRetained"] is False
+
+
+@run
+async def test_native_token_error_stops_inflight_refresh_until_explicit_relay():
+    pending = asyncio.get_running_loop().create_future()
+
+    async def provide(request):
+        return await pending
+
+    provider = AsyncMock(side_effect=provide)
+    c = client(get_recorder_token=provider)
+    await start(c)
+    await c.stop_recording()
+    needed = {
+        "recordingId": "r",
+        "owner": "alice",
+        "collectionId": "coll",
+        "sessionId": "s",
+    }
+    event(c, "recording-token-needed", **needed)
+    await asyncio.sleep(0)
+    event(c, "recording-token-error", **needed, error="rejected", fileRetained=True)
+    pending.set_result("fresh")
+    await asyncio.sleep(0)
+    event(c, "recording-token-needed", **needed)
+    await asyncio.sleep(0)
+    assert provider.call_count == 1
+    assert not any(
+        call.args[0] == "relayRecording" for call in c._send_command.call_args_list
+    )
+    await c.relay_recording("r", "manual", owner="alice")
+    assert c._send_command.call_args.args[1]["uploadToken"] == "manual"
+
+
+@run
+async def test_recording_state_error_rejects_pending_init():
+    c = client()
+    future = asyncio.get_running_loop().create_future()
+    c._futures["init"] = future
+    event(c, "error", code="RECORDING_STATE_ERROR", message="Storage unavailable")
+    with pytest.raises(CaptureCommandError) as error:
+        await future
+    assert error.value.code == "RECORDING_STATE_ERROR"
+
+
+@run
+async def test_out_of_order_wire_replies_and_retry_details():
+    c = client()
+    c._write_command = CaptureClient._write_command.__get__(c)
+    output = asyncio.StreamReader()
+    writes = []
+    proc = SimpleNamespace(
+        returncode=None,
+        stdout=output,
+        stdin=SimpleNamespace(
+            write=lambda raw: writes.append(json.loads(raw.decode().split("|", 1)[1])),
+            drain=AsyncMock(),
+        ),
+    )
+    c._proc = proc
+    reader = asyncio.create_task(c._read_stdout_loop(proc))
+    first = asyncio.create_task(c._write_command("startRecording"))
+    second = asyncio.create_task(c._write_command("stopRecording"))
+    await asyncio.sleep(0)
+    for wire, status, result in [
+        (writes[1], "success", {"status": "stopped"}),
+        (writes[0], "error", {"code": "NETWORK_ERROR", "details": {"retryable": True}}),
+    ]:
+        output.feed_data(
+            (
+                "videodb_recorder|"
+                + json.dumps(
+                    {
+                        "type": "response",
+                        "commandId": wire["commandId"],
+                        "status": status,
+                        "result": result,
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
+    assert await second == {"status": "stopped"}
+    with pytest.raises(CaptureCommandError) as error:
+        await first
+    assert error.value.code == "NETWORK_ERROR" and error.value.retryable is True
+    output.feed_eof()
+    await reader
+    assert not c._futures
+
+
+@run
+async def test_terminal_failure_retention_and_exhausted_busy():
+    for retained in [True, False]:
+        c = client()
+        await start(c)
+        await c.stop_recording()
+        event(
+            c,
+            "processing-failed",
+            recordingId="r",
+            owner="alice",
+            errorCode="PROCESSING_FAILED",
+            retryable=False,
+            fileRetained=retained,
+        )
+        payload = c._event_queue.get_nowait()["payload"]
+        assert payload["fileRetained"] is retained
+        with pytest.raises(CaptureCommandError):
+            await c.wait_for_processing(recording_id="r")
+    c = client()
+    c._send_command.side_effect = CaptureCommandError(
+        {"code": "RECORDING_BUSY", "details": {"retryable": True}}
+    )
+    with pytest.raises(CaptureCommandError) as error:
+        await c.relay_recording("r", "fresh", owner="alice")
+    assert error.value.code == "RECORDING_BUSY"
+    assert c._send_command.call_count == 3
+    assert "r" in c._retrying
