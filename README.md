@@ -5,8 +5,8 @@
 -->
 
 <!-- videodb-agents-badges:start -->
-[![Add to Claude](https://img.shields.io/badge/Add%20to%20Claude-VideoDB-D97757?style=for-the-badge&logo=claude&logoColor=white)](https://videodb.io/claude?ref=videodb-python)
-[![Add to ChatGPT](https://img.shields.io/badge/Add%20to%20ChatGPT-VideoDB-10A37F?style=for-the-badge)](https://videodb.io/chatgpt?ref=videodb-python)
+[![Add to Claude](https://img.shields.io/badge/Add%20to%20Claude-VideoDB-D97757?style=for-the-badge&logo=claude&logoColor=white)](https://videodb.io/claude?utm_source=github&utm_medium=readme&utm_campaign=videodb-python)
+[![Add to ChatGPT](https://img.shields.io/badge/Add%20to%20ChatGPT-VideoDB-10A37F?style=for-the-badge)](https://videodb.io/chatgpt?utm_source=github&utm_medium=readme&utm_campaign=videodb-python)
 <!-- videodb-agents-badges:end -->
 [![Discord][discord-shield]][discord-url]
 [![Website][website-shield]][website-url]
@@ -45,12 +45,12 @@ VideoDB Python SDK provides programmatic access to VideoDB's serverless video in
 
 VideoDB lets an AI agent watch, search and clip video.
 
-- **Claude**: [Add VideoDB from the plugin directory](https://videodb.io/claude)
-- **ChatGPT**: [Add VideoDB from the plugin directory](https://chatgpt.com/plugins/videodb)
+- **Claude**: [Add VideoDB from the plugin directory](https://videodb.io/claude?utm_source=github&utm_medium=readme&utm_campaign=videodb-python)
+- **ChatGPT**: [Add VideoDB from the plugin directory](https://videodb.io/chatgpt?utm_source=github&utm_medium=readme&utm_campaign=videodb-python)
 - **Claude Code**: `claude mcp add --transport http videodb https://mcp.videodb.io/mcp`
 - **Cursor or any MCP client**: Add the remote MCP server and log in once: `https://mcp.videodb.io/mcp`
 
-Free to start: $10 of credits, no credit card. [Steps for every client](https://docs.videodb.io/pages/mcp/connect).
+Free to start. No credit card needed. [Steps for every client](https://docs.videodb.io/pages/mcp/connect?utm_source=github&utm_medium=readme&utm_campaign=videodb-python).
 
 The Python SDK below is for writing code against VideoDB yourself.
 
@@ -109,7 +109,7 @@ pip install videodb
 
 ### Establishing a Connection
 
-Get your API key from [VideoDB Console](https://console.videodb.io). Free to start: $10 of credits, no credit card.
+Get your API key from [VideoDB Console](https://console.videodb.io). Free to start. No credit card needed.
 
 ```python
 import videodb
