@@ -1,160 +1,305 @@
 # Capture
 
-Python SDK 0.5.5 and Node SDK 0.4.3 use capture binary 0.3.10. The Python capture
-extra installs it. Capture binary 0.3.10 allows several recorder processes under one
-OS account, so pass a stable `client_name`: recovery finds recordings by it.
+Record the screen, microphone and system audio from a desktop app, and get a VideoDB video back.
+Use a live session when you need real-time streams. Record without one when you only need the finished video.
+
+## Install and supported platforms
 
 ```bash
 pip install 'videodb[capture]'
 ```
 
-Supported: macOS 13+ on Apple Silicon and Intel, Windows x64, and Linux x64 on
-Ubuntu 22.04+ with PipeWire and xdg-desktop-portal plus a ScreenCast backend.
-There is no Linux ARM64 binary.
+The `capture` extra installs the capture binary for your platform. SDK 0.5.5 uses capture binary 0.3.10.
+A server that doesn't record only needs `pip install videodb`.
 
-## API correspondence
+| Platform | Requirements |
+|---|---|
+| macOS | 13 or newer, Apple Silicon or Intel |
+| Windows x64 | Window capture needs Windows 10 build 19041 or newer |
+| Linux x64 (preview) | Ubuntu 22.04 or newer, PipeWire, and xdg-desktop-portal with a ScreenCast backend |
 
-Python keeps snake_case arguments and native response/event keys (such as
-`recordingId`, `sessionId`, `managedDeferredRecording`). Node uses camelCase
-arguments. Python timeouts are **seconds**; Node `timeoutMs` is milliseconds.
+Linux ARM64 is not supported.
 
-| Python | Node | Contract |
-|---|---|---|
-| `get_capabilities()` | `getCapabilities()` | Managed boolean plus optional resolutions, notices, instant-start fields; absent fields stay absent |
-| `start_session(id, channels, resolution=...)` | `startSession({sessionId, channels, resolution})` | Native start acknowledgement, optional recording ID; live readiness arrives separately |
-| `stop_session()` | `stopSession()` | Stops live capture; does not mean processing completed |
-| `start_recording(...)` | `startRecording({...})` | Authorized deferred capture; requires owner, collection, fresh token, channels |
-| `stop_recording(timeout=...)` | `stopRecording({timeoutMs})` | Waits for local finalization readiness |
-| `list_recordings(owner)` | `listRecordings({owner})` | Owner-scoped recovery; adopts listed jobs and can invoke token provider |
-| `list_local_recordings()` | `listLocalRecordings()` | Session-backed job history; listing itself does not relay |
-| `relay_recording(id, token, owner=...)` | `relayRecording({...})` | Fresh authorization; acceptance is not ingestion completion |
-| `wait_for_processing(recording_id=... / session_id=...)` | `waitForProcessing({...})` | Exactly one target; caches early completion, rejects final failure/exit/timeout |
-| `shutdown(wait_for_processing=False)` | `shutdown({waitForProcessing:false})` | Explicitly suspend pending delivery for recovery |
-| `pause_tracks([...])`, `resume_tracks([...])` | `pauseTracks([...])`, `resumeTracks([...])` | Legacy track names or selected channel IDs (0.3.6+) |
-| `get_audio_activity()` | `getAudioActivity()` | Read-only audio activity; works before init |
-| `get_mic_holders()` | `getMicHolders()` | Read-only holder snapshot; first call opts in to collection |
-| `get_notices()` | `getNotices()` | Active notices; also consume `recording-notice` events |
-| `get_windows()` | `getWindows()` | Native capabilities; Linux portal support must be read from the result |
-| `switch_window(...)`, `set_window_enabled(...)` | `switchWindow(...)`, `setWindowEnabled(...)` | Window selection and privacy controls |
-| `get_permission_status(kind)` | `getPermissionStatus(kind)` | Read without prompting |
-| `generate_recorder_token(collection_id, user_id)` | `generateRecorderToken({...})` | Backend-only fresh token with resolved collection ID |
-| `generate_client_token(expires_in, user_id)` | `generateClientToken(expiresIn, userId)` | Existing token API gains optional user identity |
+## Record a live session
 
-Compatibility differences: Python `request_permission()` retains its boolean
-result, while Node returns a status string; use `get_permission_status()` for
-precise status. Python accepts `screen_capture` and `screen-capture`. Existing
-Python `Channel.store` defaults to false; Node plain channel configurations
-default to true. Set `store` explicitly when sharing a configuration. Python
-`events()` yields native envelopes; Node uses named EventEmitter listeners and
-retains its historical colon-separated aliases. The old Node-only tokenless
-`startLocalRecording()` adapter is not introduced in Python: current managed
-artifacts reject tokenless capture.
-
-## Authorized recording
-
-Resolve authorization on the trusted backend. The desktop must not hold an API
-key. Verify ownership before refreshing a retained job; never authorize solely
-because a job exists on disk. `generate_recorder_token()` returns `token` and
-`collectionId` (the resolved collection, even when requesting `default`).
+Create the session and its token on your backend. Keep your API key there and send only the token to the app.
 
 ```python
-from videodb.capture import CaptureClient, AudioChannel
+import os
+import videodb
 
-# authorization comes from your authenticated backend.
-client = CaptureClient(base_url=api_url)
+conn = videodb.connect(api_key=os.environ["VIDEO_DB_API_KEY"])
+coll = conn.get_collection()
+session = coll.create_capture_session(end_user_id=user_id)
+token = conn.generate_client_token(expires_in=3600, user_id=user_id)
+# Send session.id and token to the app.
+```
+
+Then record in the app. Capture calls are async, so run the examples in this guide inside an async function.
+
+```python
+import asyncio
+from videodb.capture import CaptureClient
+
+
+async def print_events(client):
+    async for event in client.events():
+        print(event["event"], event["payload"])
+
+
+async def record(session_id, token, user_stopped):
+    client = CaptureClient(token, client_name="my-app")
+    events = asyncio.create_task(print_events(client))
+
+    await client.request_permission("microphone")
+    await client.request_permission("screen_capture")
+
+    available = await client.list_channels()
+    channels = [c for c in (available.displays.default, available.mics.default) if c]
+    for channel in channels:
+        channel.store = True
+    await client.start_session(session_id, channels, resolution="1080p")
+
+    await user_stopped.wait()  # Your asyncio.Event, set when the user stops.
+    await client.stop_session()
+    completed = await client.wait_for_processing(session_id=session_id)
+    print(completed["result"]["videoId"])
+    await client.shutdown()
+    await events
+```
+
+`start_session()` returns when local recording starts. Wait for `recording-live` before you use the live streams.
+`resolution` is `"720p"` (default) or `"1080p"`.
+
+Pass a stable `client_name` for your app. Recovery only finds recordings made with the same `client_name`.
+
+Microphone-only recording doesn't need screen access. On macOS, system audio needs the Screen Recording permission.
+Without that permission, microphone-only recording on macOS has no echo cancellation.
+
+## Record without a live session
+
+This mode creates no live streams. It needs a recorder token from your backend, and a connection when it starts.
+
+```python
+# Backend: check that the user may record into this collection first.
+authorization = conn.generate_recorder_token(collection_id, user_id)
+# Send authorization["token"] and authorization["collectionId"] to the app.
+```
+
+```python
+from videodb.capture import AudioChannel, CaptureClient, VideoChannel
+
+client = CaptureClient(client_name="my-app")
 started = await client.start_recording(
     owner=user_id,
-    collection_id=authorization['collectionId'],
-    upload_token=authorization['token'],
-    channels=[AudioChannel('mic:default', 'Microphone')],
-    live=False,
-    resolution='720p',
+    collection_id=authorization["collectionId"],
+    upload_token=authorization["token"],
+    channels=[
+        VideoChannel("display:1", "Display"),
+        AudioChannel("mic:default", "Microphone"),
+        AudioChannel("system_audio:default", "System audio"),
+    ],
 )
-# Capture until the user asks to stop.
-await client.stop_recording()
-completed = await client.wait_for_processing(recording_id=started['recordingId'])
-video_id = completed['result']['videoId']
+
+# Later, when the user stops:
+stopped = await client.stop_recording()
+if stopped["status"] == "ready":
+    completed = await client.wait_for_processing(recording_id=started["recordingId"])
+    print(completed["result"]["videoId"])
 await client.shutdown()
 ```
 
-Run examples inside an async function. `live=False` belongs only on authorized
-`start_recording()`, which also sends `mode: deferred` for older binaries. Audio
-only is supported; otherwise select at most one display/window and optional
-default microphone/system audio. Empty selections are invalid. Resolution is
-`720p` or `1080p`; native errors retain `CaptureCommandError.code`.
+Choose at most one display or window, plus the default microphone and system audio if you want them.
+Audio-only recordings work too. The result is still a video, with a black picture.
 
-A stop sent while the start is pending is honoured: the start raises
-`CAPTURE_INTERRUPTED`, and the stop's timeout counts from when the start settles.
-If nothing was recorded, `stop_recording()` returns `{"status": "cancelled"}`
-instead of `{"status": "ready", "recordingId": ...}` and nothing is delivered.
-Check `status` before reading `recordingId`; a cancelled result carries
-`recordingId`/`sessionId` only when the recorder supplied them.
+`stop_recording()` returns when the recording is finalized and queued for upload. The video is not ready yet.
+If you stop before anything was recorded, `status` is `"cancelled"` and nothing is uploaded.
 
-## Partial recordings
+To record a window, call `get_windows()` and use a returned `channelId`. Check `supported` first, mainly on Linux.
+`switch_window()` changes the window. `set_window_enabled(False)` shows gray instead of the window.
 
-Recorder 0.3.9 preserves full audio through stop when a video format change affects decoding. Such recordings have `partial: true` and `partialReason: "video_format_changed"`, with video held at the last good picture; this no longer means the recording failed. `video_dropout` and `writer_failed` are additional partial reasons in the final build. Preserve unknown reason strings. Partial media is distinct from delivery failure; wait for `processing-complete` to confirm ingestion. Legacy audio-only failures use the existing `recording-relay-failed` and `processing-failed` events with `RECONCILIATION_REQUIRED` or `DELIVERY_INTERRUPTED`.
+`pause_tracks()` and `resume_tracks()` take the channel IDs you started with, or `mic`, `system_audio` and `screen`.
+A paused screen keeps its last picture.
 
-## Events and delivery
+## Fresh tokens and recovery after a restart
 
-Consume `client.events()` in a background async task before starting capture.
-Each yielded envelope has `event` and `payload`. `recording-started` / the start
-response means local capture is running. Wait for `recording-live` before using
-live streams. `LIVE_UNAVAILABLE` means local capture continues without live
-streams. Meeting detection, window events, processing progress, and notice
-activation/clearing are forwarded unchanged. Ignore unknown notice codes.
+A token can expire before an upload finishes. Pass `get_recorder_token` and the client asks for a new one when needed.
 
-Stop readiness (`recording-ready`, `local-recording-ready`, `recording-complete`)
-is not server ingestion success. Only `processing-complete` confirms delivery.
-`retrying: true` keeps processing waits open; `retryable` alone does not. Shutdown
-normally stops capture and waits for tracked delivery. Final processing failure
-or timeout leaves the process running; fix authorization or explicitly suspend.
-Delayed retries can be retained for recovery rather than blocking shutdown.
+```python
+from videodb.capture import CaptureClient
 
-Supply an async `get_recorder_token` callback to automate refresh. It receives
-native identity fields and `forceRefresh: True`; managed jobs include owner and
-collection, session jobs include session ID. Return a fresh token or `None` for
-an unrelated job. Use either automatic refresh or manual event handling, not both.
-The default refresh limit is three; attempts reset on measured sending/server
-progress (managed jobs) or a listing, not on relay acceptance. After
-`recording-token-error` the recorder stops asking; `list_recordings()` or
-`list_local_recordings()` makes it ask again, and the SDK answers with a fresh
-token. Reusing a token is rejected and provider exceptions are sanitized. The callback should bound its own HTTP calls.
 
-`list_recordings(owner)` adopts only matching-owner jobs. Listing may request
-tokens and resume delivery when a provider is configured. For manual recovery,
-create a client without a provider, list authorized jobs, issue fresh tokens via
-your backend, relay each selected job, and await processing completion. Keep the
-same API environment and owning user. Do not blindly relay failed/incomplete jobs.
+async def get_recorder_token(request):
+    # Your backend checks ownership, then issues a new token for the same user.
+    return await fetch_fresh_token(request)
 
-## Read-only activity queries (T78)
+
+client = CaptureClient(client_name="my-app", get_recorder_token=get_recorder_token)
+
+# After a restart, list the user's recordings to resume their uploads.
+for recording in await client.list_recordings(user_id):
+    if recording["stage"] in ("ready", "uploaded", "processing"):
+        await client.wait_for_processing(recording_id=recording["recordingId"])
+```
+
+The request has a `recordingId`. It also has `owner` and `collectionId`, or a `sessionId` for a live session.
+Use `generate_recorder_token()` for the first kind and `generate_client_token(expires_in, user_id)` for live sessions.
+
+Always return a new token, because a repeated one is rejected. Return `None` for a recording the user doesn't own.
+Don't authorize a recording only because it exists on the device.
+
+The client asks for up to three tokens per recording, then emits `recording-token-error` and stops.
+List the recordings again to restart it. Change the limit with `max_token_refresh_attempts`.
+Without a live session, upload progress resets the count.
+
+For live sessions, use `list_local_recordings()`. It returns every user's sessions, so check ownership of each `sessionId`.
+
+To handle tokens yourself, leave out `get_recorder_token`. Listen for `recording-token-needed` and call
+`relay_recording(recording_id, upload_token, owner=owner)`. Leave out `owner` for live sessions.
+
+If the app closed while a recording was starting, it is listed with the stage `authorizing`.
+To continue, pass its `recordingId` as `recording_id` to `start_recording()` with the same owner and collection, and a fresh token.
+
+## Shutdown
+
+`shutdown()` stops any active recording, waits for uploads and processing, then stops the recorder.
+It waits up to 15 minutes for each recording. Change that with `timeout`, in seconds.
+
+If processing fails or times out, `shutdown()` raises and the recorder keeps running.
+Uploads waiting to retry don't block it. They resume the next time you list recordings.
+
+```python
+# Quit now and finish the uploads on the next launch.
+await client.shutdown(wait_for_processing=False)
+```
+
+## Events and recording notices
+
+Start reading events before you record. Read `client.events()` in one background task.
+
+| Event | Meaning |
+|---|---|
+| `recording-started` | Local recording is running |
+| `recording-live` | The live streams are ready |
+| `recording-ready`, `local-recording-ready` | The recording is finalized, without or with a live session |
+| `recording-token-needed`, `recording-token-error` | A fresh token is needed, or could not be used |
+| `processing-progress` | `percent` (0 to 99) and `etaSeconds`, which can be `None` |
+| `processing-complete` | The video is ready in `result` |
+| `processing-failed`, `recording-relay-failed` | Delivery failed, without or with a live session |
+| `recording-failed`, `local-recording-failed` | The recording failed, without or with a live session |
+| `recording-notice` | A condition the user should know about started or cleared |
+| `meeting-detected`, `meeting-ended` | A meeting started or ended on this device |
+
+Only `processing-complete` means the video is ready. If a failure has `retrying` set to `True`, delivery is still going on.
+
+A recording can be delivered with `partial` set to `True`, for example when its video ended early.
+`partialReason` is `video_format_changed`, `video_dropout`, `writer_failed` or a newer value. Show it to the user.
+
+Notices tell the user about problems during a recording. Show one when `active` is `True` and remove it when `False`.
+
+```python
+async for event in client.events():
+    if event["event"] != "recording-notice":
+        continue
+    notice = event["payload"]
+    if notice["active"]:
+        show_notice(notice["code"], notice["severity"])
+    else:
+        hide_notice(notice["code"])
+```
+
+Call `get_notices()` for the notices that are active right now.
+
+| Code | Meaning |
+|---|---|
+| `LOW_STORAGE`, `STORAGE_STOPPED` | Disk space is low, or too low and the recording stopped |
+| `LOW_BATTERY`, `BATTERY_STOPPED` | Battery is low, or at 5% and the recording stopped |
+| `MIC_SILENT`, `AUDIO_IDLE` | The microphone is silent, or there has been no sound for a while |
+| `SYSTEM_OVERLOADED` | The computer can't keep up |
+| `LIVE_UNAVAILABLE` | Live streams are not available, and local recording continues |
+
+Ignore codes you don't know. A recording stopped by low battery is still delivered.
+
+## Audio activity and microphone holders
 
 ```python
 activity = await client.get_audio_activity()
 holders = await client.get_mic_holders()
 ```
 
-Both commands take no parameters and are read-only. They can run before `init`:
-the SDK starts the process if needed without sending `init`. The binary always
-returns a successful snapshot, including when no recording or detector exists;
-ordinary process/transport errors can still propagate. Requires a binary with the
-the audio activity and mic holder commands, which capture binary 0.3.9 and later provide.
+Both calls only read state. They work before and during a recording.
 
-`getAudioActivity` returns `{recording, mic, systemAudio}`. Each recorded track has
-`quietSignalSeconds`, `quietSoundSeconds`, and `paused`. Active durations are
-numbers; paused tracks have both durations `null` and `paused: true`. An
-unrecorded track is `null`; when not recording, both tracks are `null` and
-`recording` is false.
+`get_audio_activity()` returns `recording`, `mic` and `systemAudio`. A source that isn't recorded is `None`.
+Each source has `quietSignalSeconds`, `quietSoundSeconds` and `paused`. Both times are `None` while it is paused.
 
-`getMicHolders` returns `{observedAt, available, mic: {apps}, camera: {inUse, apps},
-limits}`. `observedAt` is an ISO timestamp or `null`, and `camera.inUse` is a
-boolean or `null`. Before init or without a detector, `available` is false,
-`observedAt` and `camera.inUse` are null, and app arrays are empty.
+`get_mic_holders()` returns the apps using the microphone in `mic.apps`, and the camera in `camera.inUse` and `camera.apps`.
+`observedAt` is the time of the reading.
 
-The binary does no extra holder collection until `getMicHolders` is first called
-in that process. That call opts in and returns `available: false` with
-`limits: ["warming_up"]`; a subsequent detector poll fills the snapshot (about
-2 seconds, up to 30 seconds during macOS backoff). The SDK does not poll or wait
-for availability. `limits` is a string array: known values are `warming_up`,
-`mic_unavailable`, `camera_unavailable`, `camera_device_wide`, and
-`slow_observation`. Unknown values pass through unchanged. Python preserves
-native response keys and returns dictionaries (`null` becomes `None`).
+The first call starts the detection and returns `available` set to `False` with `warming_up` in `limits`. Call again after about
+2 seconds. It can take up to 30 seconds on macOS.
+
+`limits` explains missing data: `mic_unavailable`, `camera_unavailable`, `camera_device_wide` or `slow_observation`.
+Ignore values you don't know.
+
+## Errors
+
+A command the recorder rejects raises `CaptureCommandError` with a `code`. Some errors also set `retryable`.
+
+```python
+from videodb.capture import CaptureCommandError
+
+try:
+    await client.start_session(session_id, channels)
+except CaptureCommandError as error:
+    print(error.code, error)
+```
+
+| Code | Meaning |
+|---|---|
+| `INSUFFICIENT_STORAGE`, `INSUFFICIENT_BATTERY` | Too little disk space or battery to start |
+| `INVALID_RESOLUTION` | Use `720p` or `1080p` |
+| `NETWORK_ERROR` | The recording could not start because of the network |
+| `NATIVE_START_FAILED` | Capture did not start, for example because a window sent no picture |
+| `CAPTURE_INTERRUPTED` | Capture was interrupted, for example by a stop while it was starting |
+| `RECORDING_BUSY` | The recording is already being delivered, so try again shortly |
+| `TOKEN_REFRESH_FAILED` | No fresh token was accepted, so list the recordings again |
+
+Several recorders can run under one OS account. Binaries older than 0.3.10 report `INSTANCE_ALREADY_RUNNING` instead.
+
+`wait_for_processing()` raises on a final failure, on a timeout (15 minutes by default) or if the recorder exits.
+A timeout doesn't cancel the upload. Set `timeout`, in seconds, to wait longer.
+
+## Python and Node names
+
+Both SDKs share the same recorder and the same behavior. Python uses snake_case arguments and timeouts in seconds.
+Node uses camelCase arguments and `timeoutMs` in milliseconds. Result and event keys are camelCase in both.
+
+| Python | Node | What it does |
+|---|---|---|
+| `CaptureClient(client_token, client_name=..., get_recorder_token=...)` | `new CaptureClient({ sessionToken, clientName, getRecorderToken })` | Creates the client |
+| `events()` | `on(name, listener)` | Receives recorder events |
+| `request_permission(kind)` | `requestPermission(kind)` | Asks for an OS permission |
+| `get_permission_status(kind)` | `getPermissionStatus(kind)` | Reads a permission without prompting |
+| `get_capabilities()` | `getCapabilities()` | Reports what the installed recorder supports |
+| `list_channels()` | `listChannels()` | Lists microphones, displays and system audio |
+| `start_session(capture_session_id, channels, resolution=...)` | `startSession({ sessionId, channels, resolution })` | Starts a live session |
+| `stop_session()` | `stopSession()` | Stops a live session |
+| `start_recording(owner=..., collection_id=..., upload_token=..., channels=...)` | `startRecording({ owner, collectionId, uploadToken, channels })` | Starts a recording without live streams |
+| `stop_recording(timeout=...)` | `stopRecording({ timeoutMs })` | Stops it and waits for the local file to be finalized |
+| `wait_for_processing(recording_id=...)` or `(session_id=...)` | `waitForProcessing({ recordingId })` or `({ sessionId })` | Waits for the video |
+| `list_recordings(owner)` | `listRecordings({ owner })` | Lists an owner's recordings and resumes delivery |
+| `list_local_recordings()` | `listLocalRecordings()` | Lists live-session recordings |
+| `relay_recording(recording_id, upload_token, owner=...)` | `relayRecording({ recordingId, uploadToken, owner })` | Submits a fresh token |
+| `pause_tracks(tracks)`, `resume_tracks(tracks)` | `pauseTracks(tracks)`, `resumeTracks(tracks)` | Pauses and resumes sources |
+| `get_windows()` | `getWindows()` | Lists windows that can be recorded |
+| `switch_window(channel_id)` | `switchWindow({ channelId })` | Changes the recorded window |
+| `set_window_enabled(enabled)` | `setWindowEnabled({ enabled })` | Hides or shows the window picture |
+| `get_notices()` | `getNotices()` | Returns the active notices |
+| `get_audio_activity()` | `getAudioActivity()` | Reports quiet time per audio source |
+| `get_mic_holders()` | `getMicHolders()` | Reports apps using the microphone and camera |
+| `shutdown(wait_for_processing=..., timeout=...)` | `shutdown({ waitForProcessing, timeoutMs })` | Stops the recorder |
+| `conn.generate_client_token(expires_in, user_id)` | `conn.generateClientToken(expiresIn, userId)` | Backend token for live sessions |
+| `conn.generate_recorder_token(collection_id, user_id, expires_in)` | `conn.generateRecorderToken({ collectionId, userId, expiresIn })` | Backend token for recordings without a live session |
+
+Two defaults differ. `request_permission()` returns a boolean in Python and a status string in Node.
+`Channel` objects in Python default to `store=False`, while plain channel configurations default to `true` in both SDKs.
