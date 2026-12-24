@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Union
 from enum import Enum
 
 from videodb._constants import ApiPath
-from videodb._upload import upload_content
+from videodb._upload import upload_bytes, upload_content
 from videodb._utils._video import build_iframe_embed_code
 from videodb.exceptions import InvalidRequestError
 
@@ -449,29 +449,45 @@ class Lut:
         return not self.src.startswith(("http://", "https://"))
 
     def upload(self, connection) -> str:
-        """Upload a local ``.cube`` file as the server instructs.
+        """Upload a local ``.cube`` file and point ``src`` at the uploaded URL.
 
-        Called by :meth:`Timeline.generate_stream`; a ``src`` that is already a URL,
-        or a file already uploaded, is left unchanged. When the server gives an
-        upload ID it is kept in ``upload_id``; otherwise ``src`` becomes the
-        uploaded URL.
+        :meth:`Timeline.generate_stream` uploads local files itself, so calling this is
+        optional. A ``src`` that is already a URL is left unchanged. From 0.6.0 this
+        returns an upload ID, kept in ``upload_id``, when the server gives one.
 
         :param connection: API connection instance used for the upload
-        :return: The upload ID, or the URL now held in ``src``
+        :return: The URL now held in ``src``
         :rtype: str
         :raises InvalidRequestError: If the file cannot be read or the upload fails
         """
-        if self.upload_id:
-            return self.upload_id
-        if not self.is_local():
-            return self.src
+        if self.is_local():
+            self.src = self._send(connection, upload_bytes)
+            self.upload_id = None
+            warnings.warn(
+                "From videodb 0.6.0 Lut.upload() returns an upload ID instead of a URL. "
+                "Timeline.generate_stream() uploads local files itself.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return self.src
+
+    def _upload(self, connection) -> None:
+        """Upload a local file once, as the server instructs, for ``generate_stream``."""
+        if self.upload_id or not self.is_local():
+            return
+        ref = self._send(connection, upload_content)
+        self.upload_id = ref.get("upload_id")
+        if not self.upload_id:
+            self.src = ref["url"]
+
+    def _send(self, connection, send):
         try:
             with open(self.src, "rb") as fh:
                 content = fh.read()
         except OSError as e:
             raise InvalidRequestError(f"Failed to read LUT file: {e}") from None
         try:
-            ref = upload_content(
+            return send(
                 _connection=connection,
                 content=content,
                 name=os.path.basename(self.src),
@@ -481,11 +497,6 @@ class Lut:
             raise InvalidRequestError(
                 f"Failed to upload LUT: {str(e)}", getattr(e, "response", None)
             ) from None
-        if "upload_id" in ref:
-            self.upload_id = ref["upload_id"]
-            return self.upload_id
-        self.src = ref["url"]
-        return self.src
 
     def to_json(self) -> dict:
         """Convert the LUT settings to a JSON-serializable dictionary.
@@ -1436,7 +1447,7 @@ class Timeline:
         luts = [self.lut] if self.lut else []
         luts += [item.clip.lut for track in self.tracks for item in track.clips if item.clip.lut]
         for lut in luts:
-            lut.upload(self.connection)
+            lut._upload(self.connection)
 
     def _upload_timeline_data(self, json_str: str) -> dict:
         """Upload timeline JSON data as a file and return the request body that refers to it.
