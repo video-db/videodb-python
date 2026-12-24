@@ -1,3 +1,4 @@
+import io
 import os
 import threading
 import time
@@ -102,7 +103,8 @@ def _put_part(links: _PartLinks, number: int, read: Callable[[], bytes]) -> None
     for attempt in range(PART_RETRIES):
         url = links.get(number, stale=url if last_error == 403 else None)
         try:
-            response = requests.put(url, data=body, timeout=PART_TIMEOUT)
+            # A stream, not bytes: the socket timeout then covers each block, not the whole part.
+            response = requests.put(url, data=io.BytesIO(body), timeout=PART_TIMEOUT)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             last_error = e
         else:
