@@ -68,7 +68,7 @@ async def record(session_id, token, user_stopped):
     await events
 ```
 
-`start_session()` returns when local recording starts. Wait for `recording-live` before you use the live streams.
+`start_session()` returns when recording starts. Wait for `recording-live` before you use the live streams.
 `resolution` is `"720p"` (default) or `"1080p"`.
 
 Pass a stable `client_name` for your app. Recovery only finds recordings made with the same `client_name`.
@@ -146,7 +146,7 @@ The request has a `recordingId`. It also has `owner` and `collectionId`, or a `s
 Use `generate_recorder_token()` for the first kind and `generate_client_token(expires_in, user_id)` for live sessions.
 
 Always return a new token, because a repeated one is rejected. Return `None` for a recording the user doesn't own.
-Don't authorize a recording only because it exists on the device.
+Check ownership on your backend for every request.
 
 The client asks for up to three tokens per recording, then emits `recording-token-error` and stops.
 List the recordings again to restart it. Change the limit with `max_token_refresh_attempts`.
@@ -179,7 +179,7 @@ Start reading events before you record. Read `client.events()` in one background
 
 | Event | Meaning |
 |---|---|
-| `recording-started` | Local recording is running |
+| `recording-started` | Recording is running |
 | `recording-live` | The live streams are ready |
 | `recording-ready`, `local-recording-ready` | The recording is finalized, without or with a live session |
 | `recording-token-needed`, `recording-token-error` | A fresh token is needed, or could not be used |
@@ -216,7 +216,7 @@ Call `get_notices()` for the notices that are active right now.
 | `LOW_BATTERY`, `BATTERY_STOPPED` | Battery is low, or at 5% and the recording stopped |
 | `MIC_SILENT`, `AUDIO_IDLE` | The microphone is silent, or there has been no sound for a while |
 | `SYSTEM_OVERLOADED` | The computer can't keep up |
-| `LIVE_UNAVAILABLE` | Live streams are not available, and local recording continues |
+| `LIVE_UNAVAILABLE` | Live streams are not available, and recording continues |
 
 Ignore codes you don't know. A recording stopped by low battery is still delivered.
 
@@ -285,7 +285,7 @@ Node uses camelCase arguments and `timeoutMs` in milliseconds. Result and event 
 | `start_session(capture_session_id, channels, resolution=...)` | `startSession({ sessionId, channels, resolution })` | Starts a live session |
 | `stop_session()` | `stopSession()` | Stops a live session |
 | `start_recording(owner=..., collection_id=..., upload_token=..., channels=...)` | `startRecording({ owner, collectionId, uploadToken, channels })` | Starts a recording without live streams |
-| `stop_recording(timeout=...)` | `stopRecording({ timeoutMs })` | Stops it and waits for the local file to be finalized |
+| `stop_recording(timeout=...)` | `stopRecording({ timeoutMs })` | Stops it and waits for the recording to be finalized |
 | `wait_for_processing(recording_id=...)` or `(session_id=...)` | `waitForProcessing({ recordingId })` or `({ sessionId })` | Waits for the video |
 | `list_recordings(owner)` | `listRecordings({ owner })` | Lists an owner's recordings and resumes delivery |
 | `list_local_recordings()` | `listLocalRecordings()` | Lists live-session recordings |
