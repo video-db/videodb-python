@@ -24,7 +24,7 @@ UPLOAD_METHODS = "PUT, POST, MULTIPART"
 # How this SDK sends parts. The server decides part size, part count and links per call.
 PARALLEL_PARTS = 4
 PART_RETRIES = 5
-PART_TIMEOUT = (10, 300)
+PART_TIMEOUT = (30, 300)
 LINK_REFRESH_MARGIN = timedelta(minutes=2)
 
 
