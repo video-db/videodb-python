@@ -209,12 +209,12 @@ async def test_failure_and_timeout_preserve_recorder():
 @run
 async def test_default_shutdown_warns_and_stops_after_failed_delivery():
     c = client(client_token="token")
-    for rid in ("bad", "good"):
-        event(c, "local-recording-ready", recordingId=rid, sessionId="s-" + rid)
+    event(c, "local-recording-ready", recordingId="bad", sessionId="s-bad")
     event(c, "local-recording-failed", recordingId="bad", sessionId="s-bad", error="x")
     with pytest.raises(CaptureCommandError):
         await c.shutdown(wait_for_processing=True)
     assert c.initialized
+    event(c, "local-recording-ready", recordingId="good", sessionId="s-good")
 
     with pytest.warns(DeprecationWarning, match="0.6.0") as caught:
         closing = asyncio.ensure_future(c.shutdown())
@@ -298,6 +298,86 @@ async def test_start_session_after_a_rejected_stop_and_while_active():
         await c.stop_session()
     c._send_command.side_effect = reply
     assert (await c.start_session("s2", [mic]))["sessionId"] == "s2"
+
+
+@run
+async def test_only_recorder_delivery_leaves_a_session_to_wait_for():
+    for delivery in ("server", "none", "recorder", None):
+        c = client(client_token="token")
+        reply = {"sessionId": "s", "status": "recording"}
+        if delivery:
+            reply["delivery"] = delivery
+        pending = asyncio.get_running_loop().create_future()
+
+        async def command(name, params=None, timeout=30, **options):
+            if name == "startRecording":
+                assert timeout > 300  # the recorder's own limit for a start
+                return await pending
+            return {}
+
+        c._send_command.side_effect = command
+        starting = asyncio.ensure_future(
+            c.start_session("s", [AudioChannel("mic:default", "Mic")])
+        )
+        waiting = asyncio.ensure_future(c.wait_for_processing(session_id="s"))
+        await asyncio.sleep(0)
+        event(c, "recording-started", **reply)
+        pending.set_result(reply)
+        assert await starting == reply
+
+        if delivery in ("server", "none"):
+            for wait in (waiting, c.wait_for_processing(session_id="s")):
+                with pytest.raises(RuntimeError, match="Nothing to wait for"):
+                    await asyncio.wait_for(wait, 1)
+        else:
+            await asyncio.sleep(0.01)
+            assert not waiting.done()
+            event(c, "processing-complete", recordingId="r", sessionId="s", result={})
+            await waiting
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await asyncio.wait_for(c.shutdown(), 1)
+        assert not c.initialized
+
+
+@run
+async def test_stop_or_shutdown_during_a_slow_live_start():
+    for finish in ("stop_session", "shutdown"):
+        for started in (True, False, "failed"):
+            if (finish, started) == ("stop_session", "failed"):
+                continue
+            c = client(client_token="token")
+            pending = asyncio.get_running_loop().create_future()
+
+            async def command(name, params=None, timeout=30, **options):
+                if name == "startRecording":
+                    return await pending
+                if started == "failed":
+                    # The start failed by itself, so the recorder has nothing to stop.
+                    pending.set_exception(CaptureCommandError({"code": "TIMEOUT"}))
+                    raise CaptureCommandError({"code": "INVALID_STATE"})
+                if started:
+                    pending.set_result({"sessionId": "s", "delivery": "none"})
+                else:
+                    pending.set_exception(
+                        CaptureCommandError({"code": "CAPTURE_INTERRUPTED"})
+                    )
+                return {"status": "stopped"}
+
+            c._send_command.side_effect = command
+            starting = asyncio.ensure_future(
+                c.start_session("s", [AudioChannel("mic:default", "Mic")])
+            )
+            await asyncio.sleep(0)
+            options = {"wait_for_processing": True} if finish == "shutdown" else {}
+            await asyncio.wait_for(getattr(c, finish)(**options), 1)
+            await asyncio.gather(starting, return_exceptions=True)
+            assert not c.is_capturing
+            assert not c._pending_sessions
+            assert [call.args[0] for call in c._send_command.call_args_list] == [
+                "startRecording",
+                "stopRecording",
+            ]
 
 
 def test_command_error_keeps_the_raw_result():
