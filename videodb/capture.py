@@ -896,9 +896,16 @@ class CaptureClient:
         *,
         resolution=None,
     ):
-        """Start live + local capture and return the native acknowledgement.
+        """Start a live session and return the native acknowledgement.
 
-        Live streams become available on recording-live, not on this response.
+        Recorder 0.3.11+ reports who keeps the recording in ``delivery``:
+
+        - ``"recorder"``: the video is delivered after the stop. Capture starts at once, and
+          live streams become available on recording-live, not on this response.
+        - ``"server"``: the server keeps the channels with ``store=True``.
+        - ``"none"``: nothing is kept.
+
+        With the last two this returns once the live streams are ready, which can take minutes.
         """
         async with self._capture_operation(start="session"):
             self._check_open()
@@ -941,11 +948,25 @@ class CaptureClient:
                 self._pending_sessions.add(capture_session_id)
                 self._outcomes.pop("session:" + capture_session_id, None)
             try:
-                return await self._send_start_command(params)
+                started = await self._send_start_command(params)
             except BaseException:
                 self._session_id = None
                 self._pending_sessions.discard(capture_session_id)
                 raise
+            # Recorders before 0.3.11 send no delivery and deliver every session.
+            delivery = (started or {}).get("delivery") or "recorder"
+            if delivery != "recorder":
+                self._pending_sessions.discard(capture_session_id)
+                self._outcomes["session:" + capture_session_id] = RuntimeError(
+                    f"Nothing to wait for in session {capture_session_id}: "
+                    + (
+                        "no channel has store=True, so no recording is kept"
+                        if delivery == "none"
+                        else "the server keeps its recording, so export the session instead"
+                    )
+                )
+                self._changed.set()
+            return started
 
     async def _send_stop(self, params, timeout, start_settled):
         """A stop queued behind a pending start is timed from when that start settles."""
@@ -1352,8 +1373,27 @@ class CaptureClient:
             for rid in list(self._pending_recordings):
                 yield rid, None
 
+        starting, rejected = self._start_pending, None
+        if starting:
+            # A live start can take minutes, so stop it instead of waiting for it.
+            await starting["sent"].wait()
+            if (
+                starting["submitted"]
+                and starting is self._start_pending
+                and "stop_finished" not in starting
+            ):
+                managed = starting["mode"] == "managed"
+                try:
+                    await (self.stop_recording() if managed else self.stop_session())
+                except Exception as error:
+                    rejected = error
         async with self._capture_lock:
             pass
+        if rejected and self.is_capturing:
+            # Otherwise the start failed by itself and left nothing to stop.
+            if not lenient:
+                raise rejected
+            failures.append(rejected)
         async with self._listing_lock:
             pass
         if self._initialization:

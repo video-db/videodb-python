@@ -628,17 +628,19 @@ cap = coll.create_capture_session(end_user_id="user_abc")
 token = conn.generate_client_token(expires_in=86400, user_id="user_abc")
 
 # Desktop: run within an async function. Keep API keys on your backend.
-client = CaptureClient(client_token=token)
+# get_recorder_token is your async function that returns a fresh token. The capture guide has an example.
+client = CaptureClient(client_token=token, get_recorder_token=get_recorder_token)
 await client.request_permission("microphone")
 await client.request_permission("screen_capture")
 channels = await client.list_channels()
 selected = [channel for channel in
             (channels.displays.default, channels.mics.default) if channel]
+for channel in selected:
+    channel.store = True  # Set this if you want the recording later.
 started = await client.start_session(cap.id, selected, resolution="720p")
 # Consume client.events() concurrently; recording-live announces live readiness.
 # Later, when the user stops:
 await client.stop_session()
-# Delivery may require a fresh token; configure a provider or relay explicitly.
 await client.wait_for_processing(session_id=cap.id)
 await client.shutdown()
 ```
