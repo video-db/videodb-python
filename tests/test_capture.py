@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -188,7 +189,7 @@ async def test_failure_and_timeout_preserve_recorder():
     await start(c)
     await c.stop_recording()
     with pytest.raises(asyncio.TimeoutError):
-        await c.shutdown(timeout=0.01)
+        await c.shutdown(wait_for_processing=True, timeout=0.01)
     assert c.initialized
     c._write_command.assert_not_called()
     event(
@@ -203,6 +204,109 @@ async def test_failure_and_timeout_preserve_recorder():
         await c.wait_for_processing(recording_id="r", timeout=0.1)
     await c.shutdown(wait_for_processing=False)
     assert not c.initialized
+
+
+@run
+async def test_default_shutdown_warns_and_stops_after_failed_delivery():
+    c = client(client_token="token")
+    for rid in ("bad", "good"):
+        event(c, "local-recording-ready", recordingId=rid, sessionId="s-" + rid)
+    event(c, "local-recording-failed", recordingId="bad", sessionId="s-bad", error="x")
+    with pytest.raises(CaptureCommandError):
+        await c.shutdown(wait_for_processing=True)
+    assert c.initialized
+
+    with pytest.warns(DeprecationWarning, match="0.6.0") as caught:
+        closing = asyncio.ensure_future(c.shutdown())
+        overlapping = asyncio.ensure_future(c.shutdown())
+        await asyncio.sleep(0.01)
+        # The failure of one recording does not end the wait for the other.
+        c._write_command.assert_not_called()
+        with pytest.raises(RuntimeError, match="in progress"):
+            await c.shutdown(wait_for_processing=False)
+        event(
+            c, "processing-complete", recordingId="good", sessionId="s-good", result={}
+        )
+        await asyncio.gather(closing, overlapping)
+    assert len(caught) == 1
+    c._write_command.assert_awaited_once_with("shutdown", timeout=155)
+    assert not c.initialized
+
+
+@run
+async def test_default_shutdown_never_raises():
+    # A timeout alone does not ask for an error.
+    c = client()
+    await start(c)
+    with pytest.warns(DeprecationWarning, match="timed out"):
+        await c.shutdown(timeout=0.01)
+    assert not c.initialized
+
+    # Neither a stop nor a shutdown the recorder rejects reaches the caller.
+    c = client(client_token="token")
+    await c.start_session("s", [AudioChannel("mic:default", "Mic")])
+    event(c, "processing-complete", recordingId="r", sessionId="s", result={})
+    proc = c._proc
+    proc.kill = Mock(side_effect=lambda: setattr(proc, "returncode", -9))
+    c._send_command.side_effect = CaptureCommandError({"code": "INVALID_STATE"})
+    c._write_command.side_effect = RuntimeError("gone")
+    with pytest.warns(DeprecationWarning):
+        await c.shutdown()
+    proc.kill.assert_called_once()
+    assert not c.initialized
+
+
+@run
+async def test_default_shutdown_does_not_wait_for_a_token_nobody_supplies():
+    needed = {"recordingId": "r", "sessionId": "s"}
+    with patch("videodb.capture.TOKEN_GRACE", 0.05):
+        c = client(client_token="token")
+        event(c, "recording-token-needed", **needed)
+        with pytest.warns(DeprecationWarning, match="no recorder token"):
+            await asyncio.wait_for(c.shutdown(), 2)
+        assert not c.initialized
+
+        # An app that relays the token itself still gets the full wait.
+        c = client(client_token="token")
+        event(c, "recording-token-needed", **needed)
+        await c.relay_recording("r", "fresh")
+        closing = asyncio.ensure_future(c.shutdown())
+        await asyncio.sleep(0.15)
+        assert not closing.done()
+        event(c, "processing-complete", result={"videoId": "v"}, **needed)
+        await closing
+
+        # Asking to wait keeps waiting.
+        c = client(client_token="token")
+        event(c, "recording-token-needed", **needed)
+        with pytest.raises(asyncio.TimeoutError):
+            await c.shutdown(wait_for_processing=True, timeout=0.15)
+
+
+@run
+async def test_start_session_after_a_rejected_stop_and_while_active():
+    c = client(client_token="token")
+    mic = AudioChannel("mic:default", "Mic")
+    await c.start_session("s", (mic,))  # any sequence, as in 0.5.4
+    with pytest.raises(RuntimeError) as error:
+        await c.start_session("s2", [mic])
+    assert error.value.args[0]["code"] == "BUSY"
+
+    reply = c._send_command.side_effect
+    c._send_command.side_effect = CaptureCommandError({"code": "INVALID_TOKEN"})
+    with pytest.raises(CaptureCommandError):
+        await c.stop_session()
+    c._send_command.side_effect = reply
+    assert (await c.start_session("s2", [mic]))["sessionId"] == "s2"
+
+
+def test_command_error_keeps_the_raw_result():
+    result = {"code": "BUSY", "message": "Busy", "details": {"retryable": True}}
+    error = CaptureCommandError(result)
+    assert error.args[0] == result
+    assert str(error) == str(RuntimeError(result))
+    assert (error.code, error.reason, error.retryable) == ("BUSY", "Busy", True)
+    assert CaptureCommandError(None).args == ("Unknown error",)
 
 
 @run
@@ -420,22 +524,31 @@ async def test_native_window_and_permission_contracts():
     c._send_command.return_value = {"status": "granted"}
     assert await c.get_permission_status("screen_capture") == "granted"
     assert await c.request_permission("accessibility") is True
-    # The recorder acknowledges every request, even a refusal.
-    for native, expected in (
-        ("denied", False),
-        ("granted", True),
-        ("notDetermined", False),
-    ):
-        c._send_command.side_effect = lambda name, params=None, native=native: (
-            {"requested": True} if name == "requestPermission" else {"status": native}
-        )
-        assert await c.request_permission("microphone") is expected
-        c._send_command.assert_awaited_with(
-            "getPermissionStatus", {"permission": "microphone"}
-        )
-    c._send_command.side_effect = None
     with pytest.raises(ValueError):
         await c.get_permission_status("invalid")
+
+
+@run
+async def test_request_permission_reports_refusals_but_not_open_dialogs():
+    c = client()
+    # The recorder acknowledges every request, even a refusal or an open dialog.
+    for native, status, expected, warned in (
+        ("denied", "denied", False, 0),
+        ("granted", "granted", True, 0),
+        ("notDetermined", "undetermined", True, 1),
+        ("unknown", "undetermined", True, 1),
+    ):
+        c._send_command.side_effect = lambda name, params, timeout, native=native: (
+            {"requested": True} if name == "requestPermission" else {"status": native}
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert await c.request_permission("microphone") is expected
+        assert [w.category for w in caught] == [DeprecationWarning] * warned
+        assert all("0.6.0" in str(w.message) for w in caught)
+        assert await c.get_permission_status("microphone") == status
+    # The recorder waits up to 30 seconds for the user before it replies.
+    assert all(call.kwargs["timeout"] > 60 for call in c._send_command.await_args_list)
 
 
 @run

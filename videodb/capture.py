@@ -17,6 +17,11 @@ from videodb._constants import VIDEO_DB_API
 
 logger = logging.getLogger(__name__)
 
+# The recorder answers a permission request once the user does, or after 30 seconds.
+PERMISSION_TIMEOUT = 120
+# How long a default shutdown waits for the app to answer a recording-token-needed event.
+TOKEN_GRACE = 10
+
 
 def get_capture_binary_path():
     """
@@ -164,7 +169,11 @@ class Channels:
 
 
 class CaptureCommandError(RuntimeError):
-    """Native command rejection with a stable machine-readable code."""
+    """Native command rejection with a stable machine-readable code.
+
+    ``reason`` is the plain message. ``str(error)`` and ``args[0]`` hold the recorder's raw
+    result, as before 0.5.5. From 0.6.0 they hold the plain message too.
+    """
 
     def __init__(self, result):
         detail = result if isinstance(result, dict) else {}
@@ -173,7 +182,8 @@ class CaptureCommandError(RuntimeError):
             dict(detail["details"]) if isinstance(detail.get("details"), dict) else {}
         )
         self.retryable = self.details.get("retryable", detail.get("retryable"))
-        super().__init__(detail.get("message", "Recorder command failed"))
+        self.reason = detail.get("message", "Recorder command failed")
+        super().__init__("Unknown error" if result is None else result)
 
 
 class _DeliveryRetryingError(RuntimeError):
@@ -212,6 +222,8 @@ class CaptureClient:
         self._futures = {}
         self._spawned = False
         self._session_id = None
+        # The recorder tears capture down even when it rejects a stop, so a new start is allowed.
+        self._stop_rejected = False
         self._managed_id = None
         self._managed_started_at = 0
         self._start_pending = None
@@ -233,6 +245,8 @@ class CaptureClient:
         # Bumped on each recorder token error; requests made before it are dropped.
         self._token_errors = {}
         self._token_requests = {}
+        # When to stop waiting for a token the app has to supply itself.
+        self._token_deadlines = {}
         self._generation = 0
         self._shutting_down = False
         self._suspending = False
@@ -254,6 +268,7 @@ class CaptureClient:
     _changed = _loop_bound("_changed_", asyncio.Event)
     _capture_lock = _loop_bound("_capture_lock_", asyncio.Lock)
     _listing_lock = _loop_bound("_listing_lock_", asyncio.Lock)
+    _shutdown_lock = _loop_bound("_shutdown_lock_", asyncio.Lock)
     del _loop_bound
 
     @property
@@ -263,6 +278,12 @@ class CaptureClient:
     @property
     def is_capturing(self):
         return bool(self._session_id or self._managed_id)
+
+    def _check_idle(self):
+        if self.is_capturing and not self._stop_rejected:
+            raise CaptureCommandError(
+                {"code": "BUSY", "message": "A recording is already active"}
+            )
 
     def _check_open(self):
         if self._shutting_down:
@@ -537,6 +558,9 @@ class CaptureClient:
                     )
                 )
                 self._token_tasks[rid] = task
+            elif name == "recording-token-needed":
+                self._token_deadlines.setdefault(rid, time.monotonic() + TOKEN_GRACE)
+                self._changed.set()
 
     def _token_request_stale(self, rid, generation, epoch):
         """A restart or a later recorder token error supersedes this request."""
@@ -667,12 +691,16 @@ class CaptureClient:
             return await self._send_command("setWindowEnabled", params)
 
     async def get_permission_status(self, kind):
+        """Return "granted", "denied" or "undetermined" without asking the user."""
         if kind not in self.VALID_PERMISSIONS:
             raise ValueError("Invalid permission type")
         result = await self._send_command(
-            "getPermissionStatus", {"permission": kind.replace("_", "-")}
+            "getPermissionStatus",
+            {"permission": kind.replace("_", "-")},
+            timeout=PERMISSION_TIMEOUT,
         )
-        return result.get("status", "undetermined")
+        status = result.get("status")
+        return status if status in {"granted", "denied"} else "undetermined"
 
     # Valid permission types
     VALID_PERMISSIONS = {
@@ -686,7 +714,8 @@ class CaptureClient:
         """Request system permissions.
 
         :param str kind: One of "microphone", "screen_capture"
-        :return: True if granted, False if denied
+        :return: False if denied, else True. True does not prove the user has answered.
+            From 0.6.0 it is True only when access is granted.
         :raises ValueError: If kind is not a valid permission type
         """
         # Validate permission type
@@ -703,22 +732,32 @@ class CaptureClient:
         }
         binary_kind = permission_map.get(kind, kind)
         result = await self._send_command(
-            "requestPermission", {"permission": binary_kind}
+            "requestPermission",
+            {"permission": binary_kind},
+            timeout=PERMISSION_TIMEOUT,
         )
 
-        # The recorder replies {"requested": True} whether the user allowed or
-        # refused, so read the real outcome from its status check.
-        if result.get("requested") is True:
+        # The recorder replies {"requested": True} whether the user allowed, refused or has
+        # not answered, so read the real outcome from its status check.
+        requested = result.get("requested") is True
+        if requested:
             status = await self.get_permission_status(kind)
         else:
             status = result.get("status", result.get("permission_status"))
-        if status == "granted":
-            return True
-        elif status == "denied":
+        if status == "denied":
             logger.warning(f"Permission '{kind}' was denied.")
             return False
+        if requested and status == "undetermined":
+            warnings.warn(
+                "request_permission() returned True although access is not granted yet. "
+                "From videodb 0.6.0 it returns False here. "
+                "Call get_permission_status() to check.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return True
 
-        return False
+        return status == "granted"
 
     async def list_channels(self) -> Channels:
         """Query the system for available audio and video channels.
@@ -765,7 +804,8 @@ class CaptureClient:
 
     @staticmethod
     def _channels(channels, managed=False):
-        if not isinstance(channels, list) or not channels:
+        channels = list(channels or [])
+        if not channels:
             raise ValueError("At least one channel must be specified for capture")
         result = []
         for channel in channels:
@@ -862,8 +902,7 @@ class CaptureClient:
         """
         async with self._capture_operation(start="session"):
             self._check_open()
-            if self.is_capturing:
-                raise RuntimeError("A recording is already active")
+            self._check_idle()
             if not self.client_token or not capture_session_id:
                 raise ValueError("client_token and capture_session_id are required")
             selected = self._channels(channels)
@@ -891,6 +930,7 @@ class CaptureClient:
             if resolution is not None:
                 params["resolution"] = resolution
             self._session_id = capture_session_id
+            self._stop_rejected = False
             if sys.platform in {"win32", "linux"} or (
                 sys.platform == "darwin"
                 and (
@@ -922,9 +962,13 @@ class CaptureClient:
                 raise RuntimeError("Use stop_recording for managed capture")
             if not self.initialized:
                 return
-            await self._send_stop(
-                {"sessionId": self._session_id or "current"}, 155, start_settled
-            )
+            try:
+                await self._send_stop(
+                    {"sessionId": self._session_id or "current"}, 155, start_settled
+                )
+            except CaptureCommandError:
+                self._stop_rejected = True
+                raise
             self._session_id = None
 
     async def start_recording(
@@ -942,8 +986,7 @@ class CaptureClient:
         """Authorized deferred capture without live streams; stop queues delivery."""
         async with self._capture_operation(start="managed"):
             self._check_open()
-            if self.is_capturing:
-                raise RuntimeError("A recording is already active")
+            self._check_idle()
             if live is not None and live is not False:
                 raise ValueError(
                     "start_recording supports live=False only; use start_session for live capture"
@@ -981,6 +1024,8 @@ class CaptureClient:
             try:
                 started = await self._send_start_command(params)
                 rid = started["recordingId"]
+                self._session_id = None
+                self._stop_rejected = False
                 self._managed_id = rid
                 self._managed_started_at = time.monotonic()
                 self._owners[rid] = owner
@@ -1145,6 +1190,7 @@ class CaptureClient:
         if owner:
             self._owners[recording_id] = owner
         self._pending_recordings.add(recording_id)
+        self._token_deadlines.pop(recording_id, None)
         self._retrying.discard(recording_id)
         self._outcomes.pop("recording:" + recording_id, None)
         sid = self._recording_sessions.get(recording_id)
@@ -1192,7 +1238,12 @@ class CaptureClient:
         return await self._wait_for_processing(recording_id, session_id, timeout)
 
     async def _wait_for_processing(
-        self, recording_id, session_id, timeout, release_on_retry=False
+        self,
+        recording_id,
+        session_id,
+        timeout,
+        release_on_retry=False,
+        release_without_token=False,
     ):
         self._timeout(timeout)
         if bool(recording_id) == bool(session_id):
@@ -1230,64 +1281,122 @@ class CaptureClient:
                     raise RuntimeError(
                         "Recorder exited before processing completed; recover retained jobs"
                     )
-                await self._changed.wait()
+                grace = None
+                if release_without_token:
+                    deadlines = [
+                        deadline
+                        for rid, deadline in self._token_deadlines.items()
+                        if rid == recording_id
+                        or (session_id and self._recording_sessions.get(rid) == session_id)
+                    ]
+                    if deadlines:
+                        grace = min(deadlines) - time.monotonic()
+                        if grace <= 0:
+                            raise RuntimeError("no recorder token was supplied")
+                try:
+                    await asyncio.wait_for(self._changed.wait(), grace)
+                except asyncio.TimeoutError:
+                    pass
 
         return await asyncio.wait_for(wait(), timeout)
 
-    async def shutdown(self, *, wait_for_processing=True, timeout=900):
-        """Stop capture and await delivery. False suspends retained jobs for recovery.
+    async def shutdown(self, *, wait_for_processing=None, timeout=900):
+        """Stop capture, wait for delivery, then stop the recorder.
 
-        Processing failure/timeout leaves the process running for explicit recovery.
+        If delivery fails or times out, the default issues a DeprecationWarning and still
+        stops the recorder. ``wait_for_processing=True`` raises instead and leaves the
+        recorder running for recovery, which becomes the default in 0.6.0. ``False`` does
+        not wait and suspends retained jobs for recovery.
         """
-        if self._shutting_down:
+        lenient = wait_for_processing is None
+        if self._shutting_down and not lenient:
             raise RuntimeError("Shutdown already in progress")
         self._timeout(timeout)
-        self._shutting_down = True
-        try:
-            async with self._capture_lock:
-                pass
-            async with self._listing_lock:
-                pass
-            if self._initialization:
-                await asyncio.shield(self._initialization)
-            if not self.initialized:
-                return
-            if self._managed_id:
-                await self.stop_recording()
-            if self._session_id:
-                await self.stop_session()
-            if wait_for_processing:
-                for sid in list(self._pending_sessions):
-                    try:
-                        await self._wait_for_processing(None, sid, timeout, True)
-                    except _DeliveryRetryingError:
-                        pass
-                for rid in list(self._pending_recordings):
-                    try:
-                        await self._wait_for_processing(rid, None, timeout, True)
-                    except _DeliveryRetryingError:
-                        pass
-            self._suspending = True
-            self._generation += 1
-            proc = self._proc
+        async with self._shutdown_lock:
+            self._shutting_down = True
             try:
-                await self._write_command("shutdown", timeout=155)
-                # Acknowledgement precedes process exit. Do not terminate finalization.
-                await asyncio.wait_for(proc.wait(), 155)
-            except Exception:
-                # No acknowledgement or no exit in time: kill it so it is not leaked.
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                await asyncio.gather(*self._readers, return_exceptions=True)
-                raise
+                failures = await self._shutdown(
+                    wait_for_processing is not False, timeout, lenient
+                )
+            finally:
+                self._shutting_down = self._suspending = False
+        if failures:
+            error = failures[0]
+            reason = getattr(error, "reason", None) or str(error) or "timed out"
+            logger.warning(f"Recorder stopped before delivery was confirmed: {reason}")
+            warnings.warn(
+                f"shutdown() stopped the recorder before delivery was confirmed: {reason}. "
+                "From videodb 0.6.0 it raises here and leaves the recorder running. "
+                "Pass wait_for_processing=True for that now, or False to not wait.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+    async def _shutdown(self, wait, timeout, lenient):
+        """Return the failures a lenient shutdown carried on after."""
+        failures = []
+
+        async def attempt(step):
+            try:
+                await step
+            except _DeliveryRetryingError:
+                pass
+            except Exception as error:
+                if not lenient:
+                    raise
+                failures.append(error)
+
+        def pending():
+            for sid in list(self._pending_sessions):
+                yield None, sid
+            for rid in list(self._pending_recordings):
+                yield rid, None
+
+        async with self._capture_lock:
+            pass
+        async with self._listing_lock:
+            pass
+        if self._initialization:
+            await attempt(asyncio.shield(self._initialization))
+        if not self.initialized:
+            return failures
+        if self._managed_id:
+            await attempt(self.stop_recording())
+        if self._session_id and not self._stop_rejected:
+            await attempt(self.stop_session())
+        if wait:
+            for rid, sid in pending():
+                # One recording that fails must not cost the others their delivery.
+                if failures and (
+                    not self.initialized
+                    or any(isinstance(e, asyncio.TimeoutError) for e in failures)
+                ):
+                    break
+                await attempt(self._wait_for_processing(rid, sid, timeout, True, lenient))
+        if self.initialized:
+            await attempt(self._stop_process())
+        return failures
+
+    async def _stop_process(self):
+        self._suspending = True
+        self._generation += 1
+        proc = self._proc
+        try:
+            await self._write_command("shutdown", timeout=155)
+            # Acknowledgement precedes process exit. Do not terminate finalization.
+            await asyncio.wait_for(proc.wait(), 155)
+        except Exception:
+            # No acknowledgement or no exit in time: kill it so it is not leaked.
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
             await asyncio.gather(*self._readers, return_exceptions=True)
-            self._proc = None
-            self._session_id = self._managed_id = None
-            self._pending_sessions.clear()
-            self._pending_recordings.clear()
-        finally:
-            self._shutting_down = self._suspending = False
+            raise
+        await asyncio.gather(*self._readers, return_exceptions=True)
+        self._proc = None
+        self._session_id = self._managed_id = None
+        self._pending_sessions.clear()
+        self._pending_recordings.clear()
 
     async def events(self):
         """Yield native event envelopes, including meeting and recording notices."""
