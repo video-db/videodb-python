@@ -9,7 +9,7 @@ Use a live session when you need real-time streams. Record without one when you 
 pip install 'videodb[capture]'
 ```
 
-The `capture` extra installs the capture binary for your platform. SDK 0.5.5 needs capture binary 0.3.11 or newer.
+The `capture` extra installs the capture binary for your platform. SDK 0.5.5 uses capture binary 0.3.11.
 A server that doesn't record only needs `pip install videodb`.
 
 | Platform | Requirements |
